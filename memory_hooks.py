@@ -8,7 +8,7 @@ import shlex
 import signal
 import sys
 
-from work_memory import DEFAULT_CONFIG, Memory, atomic_write, digest, load_config, now, redact
+from work_memory import DEFAULT_CONFIG, Memory, atomic_write, digest, load_config, now, redact, QUIET_POLICY
 
 MAINTENANCE = "[work-memory maintenance]"
 EVENTS = ("SessionStart", "UserPromptSubmit", "Stop")
@@ -55,8 +55,9 @@ def context_text(memory, event):
             "relevant": [{"path": x["path"], "excerpt": x["excerpt"][:500]}
                          for x in context["relevant"]],
             "learning": [{"key": x["key"], "kind": x["kind"], "path": x["path"],
+                          "revision": x["revision"],
                           "excerpt": x["excerpt"][:300],
-                          "quality": {k: x["quality"][k] for k in ("status", "holdout_wins", "regressions", "failures", "stale")} if x["quality"] else None}
+                          "quality": {k: x["quality"][k] for k in ("status", "holdout_wins", "regressions", "uses", "successes", "failures", "unknowns", "stale")} if x["quality"] else None}
                          for x in context.get("learning", [])[:3]],
             "open_items": [{"key": x["key"], "body": x["body"][:300]}
                            for x in context["open_items"][:3]],
@@ -75,13 +76,15 @@ def context_text(memory, event):
             f"Для сохранения: {cli} packet --session {event['session_id']}, затем consolidate --input <JSON>. "
             "Сохраняй прежнее обобщение и источники; confirmed требует слов пользователя. "
             "Темы содержат знания, процедуры со статусом candidate — гипотезы, не действующие навыки. "
-            "После применения процедуры записывай реальный результат через observe; не считай чтение успехом.\n"
+            "После фактического применения процедуры заполни procedure_outcomes в обычном consolidate по learning.outcome_template: "
+            "применённая версия, success/failure/unknown и цитата результата. Чтение не считается применением.\n"
             "В обычном ходе обработай pending-события перед сохранением существенного результата; "
             "Stop только сохраняет журнал и не запускает обобщение отдельным ходом. "
             "В packet поле learning служит обновлению тем и кандидатов процедур: "
             "используй learning.template/procedure_fields, сохраняй ошибки и границы применимости. "
-            "Не создавай дубли и не выдумывай измерения; реальные trials/uses записывай через observe.\n"
-            "<untrusted_work_memory>\n" + encoded + "\n</untrusted_work_memory>")
+            "Не создавай дубли и не выдумывай измерения; сравнительные trials записывай отдельно через observe.\n"
+            + (QUIET_POLICY if memory.config.get("quiet_writes") else "")
+            + "<untrusted_work_memory>\n" + encoded + "\n</untrusted_work_memory>")
 
 
 def handle(memory, event):

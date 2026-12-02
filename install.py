@@ -44,6 +44,10 @@ def install():
         raise ValueError("В конфигурации уже выбран другой vault")
     state = Path(json.loads(config.read_text())["state"])
     durable_directory(state)
+    if not (state / "memory.sqlite3").exists():
+        result = main(["--config", str(config), "recover"])
+        if result:
+            return result
     if args.hooks or args.runtime_only:
         # Stable installed copy: switching the source checkout must not remove hooks.
         runtime = state / "runtime" / digest([(repo / p).read_text() for p in ("work_memory.py", "memory_hooks.py", "learning.py", "skill_reflection.py")])[:16]

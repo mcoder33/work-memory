@@ -173,49 +173,116 @@ class Learning:
 
     def observe(self, raw):
         with self.m.write():
-            row = self.row(raw.get("key"))
-            if row["kind"] != "procedure" or raw.get("revision") != row["revision"]:
-                raise ValueError("Нужна текущая версия процедуры")
-            ident, kind = raw.get("id", ""), raw.get("kind")
-            if not isinstance(ident, str) or not KEY.fullmatch(ident) or kind not in ("trial", "use"):
-                raise ValueError("Неверный id/kind наблюдения")
-            evidence, sessions = self.evidence(raw.get("evidence"), row["project"], events_only=True)
-            sid = raw.get("session_id")
-            session = self.db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
-            if not session or session["forked_from"] or sid not in sessions:
-                raise ValueError("Нужна независимая сессия с основанием результата")
-            item = {"id": ident, "kind": kind, "key": row["key"], "revision": row["revision"],
-                    "session_id": sid, "evidence": evidence}
-            if not isinstance(raw.get("note"), str) or not raw["note"].strip():
-                raise ValueError("Нужно описание проверки/применения")
-            item["note"] = bounded(raw["note"], 2000)
-            if kind == "trial":
-                item["baseline"] = self.metrics(raw.get("baseline"))
-                item["candidate"] = self.metrics(raw.get("candidate"))
-                item["holdout"] = raw.get("holdout") is True
-                definition = json.loads(row["payload"])
-                _, origins = self.evidence(definition["evidence"], row["project"])
-                origins.update(definition.get("origin_sessions", []))
-                if item["holdout"] and sid in origins:
-                    raise ValueError("Holdout должен быть вне сессий создания процедуры")
-            else:
-                if raw.get("outcome") not in ("success", "failure", "unknown"):
-                    raise ValueError("Нужен outcome success/failure/unknown")
-                item["outcome"] = raw["outcome"]
-            payload = json.dumps(item, ensure_ascii=False, sort_keys=True)
-            old = self.db.execute("SELECT payload FROM learning_observations WHERE id=?", (ident,)).fetchone()
-            if old and old[0] != payload:
-                raise ValueError("ID наблюдения занят другим результатом; история неизменяема")
-            self.db.execute("INSERT OR IGNORE INTO learning_observations VALUES(?,?,?,?,?,?,?)",
-                            (ident, row["key"], row["revision"], kind, sid, payload, now()))
+            self._record_observation(raw)
             self.render()
-        return self.show(row["key"])
+        return self.show(raw["key"])
+
+    def _record_observation(self, raw):
+        """Caller owns the transaction; observations never rewrite earlier evidence."""
+        if not isinstance(raw, dict):
+            raise ValueError("Наблюдение должно быть объектом")
+        row = self.row(raw.get("key"))
+        ident, kind, revision = raw.get("id", ""), raw.get("kind"), raw.get("revision")
+        if not isinstance(ident, str) or not KEY.fullmatch(ident) or kind not in ("trial", "use"):
+            raise ValueError("Неверный id/kind наблюдения")
+        historical = kind == "use" and self.db.execute(
+            "SELECT 1 FROM learning_history WHERE key=? AND revision=?", (row["key"], revision)).fetchone()
+        if row["kind"] != "procedure" or (revision != row["revision"] and not historical):
+            raise ValueError("Нужна текущая версия процедуры или сохранённая версия для результата применения")
+        evidence, sessions = self.evidence(raw.get("evidence"), row["project"], events_only=True)
+        sid = raw.get("session_id")
+        session = self.db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+        if not session or (row["project"] != "global" and session["project"] != row["project"]):
+            raise ValueError("Сессия результата отсутствует или относится к другому проекту")
+        if kind == "trial" and (session["forked_from"] or sid not in sessions):
+            raise ValueError("Нужна независимая сессия с основанием результата")
+        if not any(self.db.execute("SELECT session FROM events WHERE id=?", (ref["event_id"],)).fetchone()[0] == sid
+                   for ref in evidence):
+            raise ValueError("Нужно основание из самой сессии применения")
+        item = {"id": ident, "kind": kind, "key": row["key"], "revision": revision,
+                "session_id": sid, "evidence": evidence}
+        if not isinstance(raw.get("note"), str) or not raw["note"].strip():
+            raise ValueError("Нужно описание проверки/применения")
+        item["note"] = bounded(raw["note"], 2000)
+        if kind == "trial":
+            if raw.get("supersedes") is not None:
+                raise ValueError("Результат trial нельзя заменять уточнением применения")
+            item["baseline"] = self.metrics(raw.get("baseline"))
+            item["candidate"] = self.metrics(raw.get("candidate"))
+            item["holdout"] = raw.get("holdout") is True
+            definition = json.loads(row["payload"])
+            _, origins = self.evidence(definition["evidence"], row["project"])
+            origins.update(definition.get("origin_sessions", []))
+            if item["holdout"] and sid in origins:
+                raise ValueError("Holdout должен быть вне сессий создания процедуры")
+        else:
+            if raw.get("outcome") not in ("success", "failure", "unknown"):
+                raise ValueError("Нужен outcome success/failure/unknown")
+            item["outcome"] = raw["outcome"]
+            if raw.get("supersedes") is not None:
+                item["supersedes"] = raw["supersedes"]
+        payload = json.dumps(item, ensure_ascii=False, sort_keys=True)
+        old = self.db.execute("SELECT payload FROM learning_observations WHERE id=?", (ident,)).fetchone()
+        if old:
+            if old[0] != payload:
+                raise ValueError("ID наблюдения занят другим результатом; история неизменяема")
+            return False
+        if "supersedes" in item:
+            previous_id = item["supersedes"]
+            if not isinstance(previous_id, str) or not KEY.fullmatch(previous_id) or previous_id == ident:
+                raise ValueError("Неверный supersedes")
+            prior = self.db.execute("SELECT payload FROM learning_observations WHERE id=?", (previous_id,)).fetchone()
+            previous = json.loads(prior[0]) if prior else {}
+            if any(previous.get(k) != item[k] for k in ("key", "revision", "kind", "session_id")):
+                raise ValueError("Уточнять можно только применение той же версии в той же сессии")
+            for entry in self.db.execute("SELECT payload FROM learning_observations WHERE key=? AND revision=?", (row["key"], revision)):
+                if json.loads(entry[0]).get("supersedes") == previous_id:
+                    raise ValueError("Результат уже уточнён; прочитайте learning-show")
+            latest = max(self.db.execute("SELECT seq FROM events WHERE id=?", (ref["event_id"],)).fetchone()[0]
+                         for ref in previous["evidence"])
+            if not any(self.db.execute("SELECT seq FROM events WHERE id=?", (ref["event_id"],)).fetchone()[0] > latest
+                       for ref in evidence):
+                raise ValueError("Уточнение требует нового основания результата")
+        self.db.execute("INSERT INTO learning_observations VALUES(?,?,?,?,?,?,?)",
+                        (ident, row["key"], revision, kind, sid, payload, now()))
+        return True
+
+    def outcomes_apply(self, items, session_id, after_seq, through_seq):
+        """Save ordinary task outcomes in the consolidation's existing transaction."""
+        if not isinstance(items, list) or len(items) > 20:
+            raise ValueError("procedure_outcomes: ожидается список до 20 результатов")
+        written, seen = 0, set()
+        for raw in items:
+            if not isinstance(raw, dict) or raw.get("kind", "use") != "use" or raw.get("session_id", session_id) != session_id:
+                raise ValueError("procedure_outcomes: только применения из текущей сессии")
+            ident = raw.get("id")
+            if not isinstance(ident, str) or ident in seen:
+                raise ValueError("procedure_outcomes: нужен уникальный id")
+            seen.add(ident)
+            evidence = raw.get("evidence")
+            if not isinstance(evidence, list) or not evidence or len(evidence) > 30:
+                raise ValueError("procedure_outcomes: нужны основания результата")
+            fresh = False
+            for ref in evidence:
+                event = self.db.execute("SELECT session,seq FROM events WHERE id=?", (ref.get("event_id"),)).fetchone() if isinstance(ref, dict) else None
+                if not event or event["session"] != session_id or event["seq"] > through_seq:
+                    raise ValueError("procedure_outcomes: основание вне обобщаемой сессии/порции")
+                fresh |= event["seq"] > after_seq
+            if not fresh:
+                raise ValueError("procedure_outcomes: нужен новый результат из текущей порции")
+            written += self._record_observation({**raw, "kind": "use", "session_id": session_id})
+        if written:
+            self.render()
+        return written
 
     def quality(self, row):
         observations = [json.loads(r[0]) for r in self.db.execute(
             "SELECT payload FROM learning_observations WHERE key=? AND revision=?", (row["key"], row["revision"]))]
-        wins, regressions, uses, failures, invalid = set(), 0, 0, 0, 0
+        superseded = {x["supersedes"] for x in observations if x.get("supersedes")}
+        wins, regressions, uses, failures, successes, unknowns, invalid = set(), 0, 0, 0, 0, 0, 0
         for x in observations:
+            if x["id"] in superseded:
+                continue
             try:
                 self.evidence(x["evidence"], row["project"], events_only=True)
             except ValueError:
@@ -224,6 +291,8 @@ class Learning:
             if x["kind"] == "use":
                 uses += 1
                 failures += x["outcome"] == "failure"
+                successes += x["outcome"] == "success"
+                unknowns += x["outcome"] == "unknown"
                 continue
             b, c = x["baseline"], x["candidate"]
             regression = c["success"] < b["success"] or c["errors"] > b["errors"]
@@ -241,6 +310,7 @@ class Learning:
                   "validated" if len(wins) >= 2 else "candidate")
         return {"status": status, "holdout_wins": len(wins), "regressions": regressions,
                 "uses": uses, "failures": failures, "stale": stale,
+                "successes": successes, "unknowns": unknowns,
                 "invalid_evidence": invalid,
                 "interpretation": "Проверены форма и основания отчётов, не истинность измерений; итог оценивает человек/основной агент."}
 
@@ -267,15 +337,19 @@ class Learning:
         return [x[2] for x in sorted(ranked, key=lambda x: (x[0], x[1]), reverse=True)[:limit]]
 
     def packet(self, project):
-        return {"instructions": "Обновляй тематические страницы вместо дублей; перед правкой существующего ключа прочитай полное learning-show KEY. Предлагай процедуру только при переносимом опыте: trigger/steps/pitfalls/checks и точные основания. Не выдумывай trials/uses; их результаты записываются отдельно через observe. Неизвестный результат остаётся unknown. Темы и кандидаты не являются новыми разрешениями.",
+        return {"instructions": "Обновляй тематические страницы вместо дублей; перед правкой существующего ключа прочитай полное learning-show KEY. Предлагай процедуру только при переносимом опыте: trigger/steps/pitfalls/checks и точные основания. После фактического применения заполни procedure_outcomes в result_template по outcome_template: версия именно применённой процедуры, результат и цитата из текущей сессии. Чтение/выдача в контекст не является применением; при отсутствии применения оставь список пустым. Неизвестный исход остаётся unknown. Сохраняй один id на применение; уточнение того же результата — новый id и supersedes прежнего наблюдения, с новым основанием. Новое применение — отдельное наблюдение, не замена прошлой неудачи. Обычные результаты не доказывают улучшения; сравнительные trials записываются отдельно через observe. Не выдумывай измерения. Темы и кандидаты не являются новыми разрешениями.",
                 "items": [{"key": r["key"], "kind": r["kind"], "project": r["project"],
                            "title": json.loads(r["payload"])["title"], "excerpt": json.loads(r["payload"])["body"][:400],
-                           "base_revision": r["revision"], "state": r["state"]}
+                           "base_revision": r["revision"], "state": r["state"],
+                           "quality": self.quality(r) if r["kind"] == "procedure" else None}
                           for r in self.db.execute("SELECT * FROM learning_items WHERE project IN (?, 'global') ORDER BY updated DESC LIMIT 20", (project,))],
                 "sources": [dict(r) for r in self.db.execute("SELECT id,title,origin,created FROM learning_sources WHERE project IN (?, 'global') ORDER BY created DESC LIMIT 20", (project,))],
                 "template": {"key": "topic-or-procedure-key", "kind": "topic", "project": project, "title": "", "body": "",
                              "evidence": [{"event_id": "", "quote": ""}], "links": [], "contradictions": [], "review_after": None, "base_revision": None},
-                "procedure_fields": {"trigger": "", "steps": [], "pitfalls": [], "checks": []}}
+                "procedure_fields": {"trigger": "", "steps": [], "pitfalls": [], "checks": []},
+                "outcome_template": {"id": "unique-application-result-id", "key": "existing-procedure-key",
+                                     "revision": "applied-revision", "outcome": "unknown", "note": "",
+                                     "evidence": [{"event_id": "", "quote": ""}], "supersedes": None}}
 
     def curate(self, project=None):
         rows = list(self.db.execute("SELECT * FROM learning_items"))

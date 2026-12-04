@@ -1,3 +1,4 @@
+from itertools import permutations
 import json
 import sqlite3
 from pathlib import Path
@@ -247,4 +248,113 @@ class OwnerPreferencesTest(unittest.TestCase):
                 [(source, line)] = db.execute("SELECT source,line FROM events WHERE id=?",
                                               (item["evidence"][0]["event_id"],)).fetchall()
                 self.assertEqual(json.loads(Path(source).read_text().splitlines()[line-1])["source_id"], "native-001")
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)
+
+    def test_claude_binding_uses_native_order_regardless_of_competing_delivery(self):
+        for native_second, submitted_second, expected in ((0, 2, "codex-b"), (2, 0, "claude-a")):
+            for before_binding in (True, False):
+                with self.subTest(native_second=native_second, before_binding=before_binding), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    quote = "Запомни, когда я говорю пряность, я имею в виду кардамон"
+                    pending = {"client": "claude", "session": "claude-001", "quote": quote,
+                               "source_id": "pending:0123456789abcdef0123456789abcdef",
+                               "timestamp": f"2026-12-04T09:00:0{submitted_second}Z"}
+                    native = dict(pending, source_id="claude-a", timestamp=f"2026-12-04T09:00:0{native_second}Z",
+                                  provisional_source_id=pending["source_id"])
+                    competitor = {"client": "codex", "session": "codex-001", "source_id": "codex-b",
+                                  "timestamp": "2026-12-04T09:00:01Z",
+                                  "quote": "Исправляю, когда я говорю пряность, я имею в виду куркуму"}
+                    self.assertEqual(prefs.exchange(root, [pending])[0]["source_id"], pending["source_id"])
+                    with sqlite3.connect(root/"state/memory.sqlite3") as db:
+                        [(original_id,)] = db.execute("SELECT id FROM events").fetchall()
+                    for event in (competitor, native) if before_binding else (native, competitor):
+                        prefs.exchange(root, [event])
+                    self.assertEqual([e["source_id"] for e in prefs.exchange(root, [])], [expected])
+                    with sqlite3.connect(root/"state/memory.sqlite3") as db:
+                        source, line = db.execute("SELECT source,line FROM events WHERE id=?", (original_id,)).fetchone()
+                        self.assertEqual(json.loads(Path(source).read_text().splitlines()[line-1])["source_id"], "claude-a")
+
+    def test_two_pending_claude_sessions_and_codex_converge_after_both_native_rows(self):
+        for native_seconds, expected in (((1, 4), "claude-b"), ((0, 1), "codex-c")):
+            for arrival in permutations(("A", "B", "C")):
+                with self.subTest(native_seconds=native_seconds, arrival=arrival), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    base = {"client": "claude", "timestamp": "2026-12-04T09:00:05Z"}
+                    first = dict(base, session="claude-001", source_id="pending:0123456789abcdef0123456789abcdef",
+                                 quote="Запомни, когда я говорю пряность, я имею в виду кардамон")
+                    second = dict(base, session="claude-002", source_id="pending:1123456789abcdef0123456789abcdef",
+                                  quote="Исправляю, когда я говорю пряность, я имею в виду паприку")
+                    reactions = {"A": dict(first, source_id="claude-a", provisional_source_id=first["source_id"],
+                                           timestamp=f"2026-12-04T09:00:0{native_seconds[0]}Z"),
+                                 "B": dict(second, source_id="claude-b", provisional_source_id=second["source_id"],
+                                           timestamp=f"2026-12-04T09:00:0{native_seconds[1]}Z"),
+                                 "C": {"client": "codex", "session": "codex-001", "source_id": "codex-c",
+                                       "timestamp": "2026-12-04T09:00:02Z",
+                                       "quote": "Исправляю, когда я говорю пряность, я имею в виду куркуму"}}
+                    for pending in (first, second):
+                        self.assertEqual(prefs.exchange(root, [pending])[0]["source_id"], pending["source_id"])
+                    with sqlite3.connect(root/"state/memory.sqlite3") as db:
+                        published = {session: event_id for session, event_id in db.execute("SELECT session,id FROM events")}
+                    for name in arrival:
+                        prefs.exchange(root, [reactions[name]])
+                    self.assertEqual(prefs.exchange(root, [reactions[n] for n in reversed(arrival)])[0]["source_id"], expected)
+                    with sqlite3.connect(root/"state/memory.sqlite3") as db:
+                        bound = {}
+                        for session, event_id, source, line in db.execute("SELECT session,id,source,line FROM events"):
+                            if session in published:
+                                evidence = json.loads(Path(source).read_text().splitlines()[line-1])
+                                bound[evidence["source_id"]] = event_id
+                        self.assertEqual(set(bound), {"claude-a", "claude-b"})
+                        self.assertEqual(set(bound.values()), set(published.values()))
+
+    def test_mirror_uses_authoritative_winner_after_provisional_clock_moves_back(self):
+        for previously_seen in (True, False):
+            with self.subTest(previously_seen=previously_seen), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                vault = root/"mirror-vault"
+                vault.mkdir()
+                mirror_cfg = {"vault": str(vault), "state": str(root/"mirror-state"), "sources": [], "since": "1970-01-01"}
+                config_file = root/"mirror.json"
+                config_file.write_text(json.dumps(mirror_cfg))
+                cfg = {"store": str(root/"authority"), "cache": str(root/"cache"), "mirror": str(config_file)}
+                pending = {"client": "claude", "session": "claude-001", "timestamp": "2026-12-04T09:00:02Z",
+                           "source_id": "pending:0123456789abcdef0123456789abcdef",
+                           "quote": "Запомни, когда я говорю пряность, я имею в виду кардамон"}
+                native = dict(pending, source_id="claude-a", timestamp="2026-12-04T09:00:00Z",
+                              provisional_source_id=pending["source_id"])
+                newer = {"client": "codex", "session": "codex-001", "source_id": "codex-b",
+                         "timestamp": "2026-12-04T09:00:01Z",
+                         "quote": "Исправляю, когда я говорю пряность, я имею в виду куркуму"}
+                if previously_seen:
+                    prefs.refresh(cfg, [newer])
+                self.assertEqual(prefs.refresh(cfg, [pending])[0]["source_id"], pending["source_id"])
+                if not previously_seen:
+                    self.assertEqual(prefs.refresh(cfg, [newer])[0]["source_id"], pending["source_id"])
+                authority = prefs.refresh(cfg, [native])
+                self.assertEqual(authority[0]["source_id"], "codex-b")
+                mirror = prefs.Memory.read_snapshot(mirror_cfg)
+                try:
+                    self.assertEqual(prefs.active(mirror.db), authority)
+                finally:
+                    mirror.close()
+
+    def test_provisional_retains_only_the_best_confirmed_competitor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pending = {"client": "claude", "session": "claude-001", "timestamp": "2026-12-04T09:00:05Z",
+                       "source_id": "pending:0123456789abcdef0123456789abcdef",
+                       "quote": "Запомни, когда я говорю пряность, я имею в виду кардамон"}
+            native = dict(pending, source_id="claude-a", timestamp="2026-12-04T09:00:00Z",
+                          provisional_source_id=pending["source_id"])
+            prefs.exchange(root, [pending])
+            for second, spice in ((2, "куркуму"), (3, "паприку"), (1, "гвоздику")):
+                competitor = {"client": "codex", "session": "codex-001", "source_id": f"codex-{second}",
+                              "timestamp": f"2026-12-04T09:00:0{second}Z",
+                              "quote": f"Исправляю, когда я говорю пряность, я имею в виду {spice}"}
+                self.assertEqual(prefs.exchange(root, [competitor])[0]["source_id"], pending["source_id"])
+            with sqlite3.connect(root/"state/memory.sqlite3") as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM owner_deferred_preferences").fetchone()[0], 1)
+            self.assertEqual(prefs.exchange(root, [native])[0]["source_id"], "codex-3")
+            with sqlite3.connect(root/"state/memory.sqlite3") as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM owner_deferred_preferences").fetchone()[0], 0)
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)

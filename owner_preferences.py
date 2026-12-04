@@ -129,6 +129,18 @@ def owner_operation(event, source_id):
     return digest(["owner-preference", event["client"], event["session"], source_id])
 
 
+def is_provisional(event):
+    return event["client"] == "claude" and CLAUDE_PENDING_ID.fullmatch(event["source_id"]) is not None
+
+
+def owner_version(memory, table, key, event, source_id):
+    return memory.db.execute(f"SELECT payload,revision FROM {table} WHERE key=? "
+                             "AND json_extract(payload,'$.owner_source.client')=? "
+                             "AND json_extract(payload,'$.owner_source.session')=? "
+                             "AND json_extract(payload,'$.owner_source.source_id')=?",
+                             (key, event["client"], event["session"], source_id)).fetchone()
+
+
 def bind_claude_source(memory, key, event):
     pending = event.get("provisional_source_id")
     if pending is None:
@@ -137,11 +149,7 @@ def bind_claude_source(memory, key, event):
     memory.db.execute("INSERT OR IGNORE INTO applied_operations(id,result) VALUES(?,?)",
                       (owner_operation(event, pending), "{}"))
     for table in ("knowledge", "knowledge_history"):
-        row = memory.db.execute(f"SELECT payload,revision FROM {table} WHERE key=? "
-                                "AND json_extract(payload,'$.owner_source.client')='claude' "
-                                "AND json_extract(payload,'$.owner_source.session')=? "
-                                "AND json_extract(payload,'$.owner_source.source_id')=?",
-                                (key, event["session"], pending)).fetchone()
+        row = owner_version(memory, table, key, event, pending)
         if row is None:
             continue
         item = json.loads(row["payload"])
@@ -154,44 +162,109 @@ def bind_claude_source(memory, key, event):
         item["owner_source"] = event
         memory.db.execute(f"UPDATE {table} SET payload=?,revision=? WHERE key=? AND revision=?",
                           (json.dumps(item, ensure_ascii=False), digest(item), key, row["revision"]))
+        if table == "knowledge":
+            memory.db.execute("UPDATE knowledge SET updated=? WHERE key=?", (event["timestamp"], key))
         return table
     return None
 
 
-def persist(memory, records):
+def make_owner_preference(memory, key, body, event):
+    sid = "owner-" + digest([event["client"], event["session"]])[:24]
+    origin, number = source_line(memory, sid, event)
+    memory.db.execute("INSERT INTO sessions(id,project,cwd,source,started,updated,state) VALUES(?,?,?,?,?,?,'completed') "
+                      "ON CONFLICT(id) DO UPDATE SET updated=max(updated,excluded.updated)",
+                      (sid, "global", "", origin, event["timestamp"], event["timestamp"]))
+    memory.add_event(sid, "user", event["quote"], event["timestamp"], origin, number)
+    event_id = digest([sid, "user", event["timestamp"], event["quote"]])[:32]
+    return {"key": key, "kind": "preference", "status": "confirmed", "project": "global", "title": body[:120],
+            "body": body, "owner_source": event, "evidence": [{"event_id": event_id, "quote": event["quote"]}], "supersedes": []}
+
+
+def set_current_preference(memory, key, current, item, archived_revision=None):
+    if current:
+        memory.db.execute("INSERT OR IGNORE INTO knowledge_history VALUES(?,?,?,?)",
+                          (key, current["revision"], current["payload"], now()))
+    if archived_revision is not None:
+        memory.db.execute("DELETE FROM knowledge_history WHERE key=? AND revision=?", (key, archived_revision))
+    memory.db.execute("INSERT OR REPLACE INTO knowledge VALUES(?,?,?,?)",
+                      (key, json.dumps(item, ensure_ascii=False), digest(item), item["owner_source"]["timestamp"]))
+
+
+def deferred_preference(memory, key):
+    row = memory.db.execute("SELECT event FROM owner_deferred_preferences WHERE key=?", (key,)).fetchone()
+    return json.loads(row["event"]) if row else None
+
+
+def restore_owner_version(memory, key, current, event):
+    archived = owner_version(memory, "knowledge_history", key, event, event["source_id"])
+    if archived:
+        set_current_preference(memory, key, current, json.loads(archived["payload"]), archived["revision"])
+    return archived is not None
+
+
+def reconsider_after_binding(memory, key):
+    current = memory.db.execute("SELECT payload,revision FROM knowledge WHERE key=?", (key,)).fetchone()
+    best = json.loads(current["payload"])
+    archived_revision = None
+    for row in memory.db.execute("SELECT payload,revision FROM knowledge_history WHERE key=? ORDER BY recorded,revision", (key,)):
+        item = json.loads(row["payload"])
+        source = item.get("owner_source")
+        if source and preference(source["quote"]) and not already_current(best["owner_source"], source):
+            best, archived_revision = item, row["revision"]
+    deferred = deferred_preference(memory, key)
+    accepted = preference(deferred["quote"]) if deferred else None
+    changed = False
+    if accepted and not already_current(best["owner_source"], deferred):
+        best = make_owner_preference(memory, key, accepted[1], deferred)
+        set_current_preference(memory, key, current, best)
+        changed = True
+    elif archived_revision is not None:
+        set_current_preference(memory, key, current, best, archived_revision)
+        changed = True
+    if not is_provisional(best["owner_source"]):
+        memory.db.execute("DELETE FROM owner_deferred_preferences WHERE key=?", (key,))
+    return changed
+
+
+def persist(memory, records, *, authoritative_snapshot=False):
     checked = [validate(event) for event in records]
     changed = set()
     with memory.write():
+        if not authoritative_snapshot:
+            memory.db.execute("CREATE TABLE IF NOT EXISTS owner_deferred_preferences (key TEXT PRIMARY KEY,event TEXT NOT NULL)")
         for (key, body), event in checked:
             operation = owner_operation(event, event["source_id"])
+            current = memory.db.execute("SELECT payload,revision FROM knowledge WHERE key=?", (key,)).fetchone()
             if memory.db.execute("SELECT 1 FROM applied_operations WHERE id=?", (operation,)).fetchone():
-                continue
-            memory.db.execute("INSERT INTO applied_operations(id,result) VALUES(?,?)", (operation, "{}"))
+                if not authoritative_snapshot or (current and json.loads(current["payload"])["owner_source"] == event):
+                    continue
+                if restore_owner_version(memory, key, current, event):
+                    changed.add(key)
+                    continue
+            memory.db.execute("INSERT OR IGNORE INTO applied_operations(id,result) VALUES(?,?)", (operation, "{}"))
             bound = bind_claude_source(memory, key, event)
             if bound is not None:
-                if bound == "knowledge":
+                if authoritative_snapshot:
+                    moved = bound == "knowledge_history" and restore_owner_version(memory, key, current, event)
+                else:
+                    moved = reconsider_after_binding(memory, key)
+                if moved or bound == "knowledge":
                     changed.add(key)
                 continue
-            current = memory.db.execute("SELECT payload,revision FROM knowledge WHERE key=?", (key,)).fetchone()
-            if current:
+            if current and not authoritative_snapshot:
                 previous = json.loads(current["payload"])["owner_source"]
                 if already_current(previous, event):
+                    if is_provisional(previous) and not is_provisional(event):
+                        # Until the provisional clock is replaced, only the best confirmed loser can still win.
+                        deferred = deferred_preference(memory, key)
+                        if deferred is None or not already_current(deferred, event):
+                            memory.db.execute("INSERT OR REPLACE INTO owner_deferred_preferences VALUES(?,?)",
+                                              (key, json.dumps(event, ensure_ascii=False)))
                     continue
-            sid = "owner-" + digest([event["client"], event["session"]])[:24]
-            origin, number = source_line(memory, sid, event)
-            memory.db.execute("INSERT INTO sessions(id,project,cwd,source,started,updated,state) VALUES(?,?,?,?,?,?,'completed') "
-                              "ON CONFLICT(id) DO UPDATE SET updated=max(updated,excluded.updated)",
-                              (sid, "global", "", origin, event["timestamp"], event["timestamp"]))
-            memory.add_event(sid, "user", event["quote"], event["timestamp"], origin, number)
-            event_id = digest([sid, "user", event["timestamp"], event["quote"]])[:32]
-            item = {"key": key, "kind": "preference", "status": "confirmed", "project": "global", "title": body[:120],
-                    "body": body, "owner_source": event, "evidence": [{"event_id": event_id, "quote": event["quote"]}], "supersedes": []}
-            if current:
-                memory.db.execute("INSERT OR IGNORE INTO knowledge_history VALUES(?,?,?,?)",
-                                  (key, current["revision"], current["payload"], now()))
-            memory.db.execute("INSERT OR REPLACE INTO knowledge VALUES(?,?,?,?)",
-                              (key, json.dumps(item, ensure_ascii=False), digest(item), event["timestamp"]))
+            set_current_preference(memory, key, current, make_owner_preference(memory, key, body, event))
             changed.add(key)
+            if not authoritative_snapshot and not is_provisional(event):
+                memory.db.execute("DELETE FROM owner_deferred_preferences WHERE key=?", (key,))
         memory.render_knowledge(changed)
     return active(memory.db)
 
@@ -326,7 +399,7 @@ def refresh(config, records):
             mirror = Memory(load_config(Path(config["mirror"])))
             try:
                 if values:
-                    persist(mirror, values)
+                    persist(mirror, values, authoritative_snapshot=True)
             finally:
                 mirror.close()
         atomic_write(cache, snapshot)

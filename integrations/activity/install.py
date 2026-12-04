@@ -42,7 +42,9 @@ def install(roots, runner=None, workmem=None):
         cfg["stealthbox_workmem"] = workmem
         cfg.pop("mac_runner", None)
     elif runner:
+        # Each switch leaves exactly one lookup form for the hook to follow.
         cfg["mac_runner"] = runner
+        cfg.pop("stealthbox_workmem", None)
 
     files = [
         Path(__file__).with_name("claude_activity.py"),

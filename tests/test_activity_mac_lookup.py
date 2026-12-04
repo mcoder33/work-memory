@@ -128,6 +128,19 @@ class InstallMacLookupTest(unittest.TestCase):
             cfg = self.install(home, workmem={"executable": "/sb", "config": "/c"})
             self.assertEqual(cfg["stealthbox_workmem"], {"executable": "/sb", "config": "/c"})
             self.assertNotIn("mac_runner", cfg)
+            # Switching back leaves only the legacy form, so the hook follows it.
+            cfg = self.install(home, runner=legacy)
+            self.assertEqual(cfg["mac_runner"], legacy)
+            self.assertNotIn("stealthbox_workmem", cfg)
+
+    def test_reinstall_without_lookup_flags_keeps_the_configured_form(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            workmem = {"executable": "/sb", "config": "/c"}
+            self.install(home, workmem=workmem)
+            cfg = self.install(home)
+            self.assertEqual(cfg["stealthbox_workmem"], workmem)
+            self.assertNotIn("mac_runner", cfg)
 
     def test_command_line_flags_are_exclusive(self):
         script = Path(activity_install.__file__)

@@ -75,7 +75,7 @@ def status_request(text):
 
 def publish_snapshot(memory):
     """Publish a sealed, reduced database. Never use immutable mode on the live WAL."""
-    from work_memory import now, sync_directory
+    from work_memory import digest, now, sync_directory
 
     target = memory.state / "activity-snapshot.sqlite3"
     allowed = sorted(memory.config.get("include_projects", []))
@@ -95,6 +95,39 @@ def publish_snapshot(memory):
                     ),
                 )
                 db.execute("BEGIN")
+                # Visible event payloads are append-only. A role migration changes the seq aggregate.
+                signature = digest(
+                    [
+                        2,
+                        allowed,
+                        db.execute(
+                            "SELECT count(*),max(seq),sum(seq) FROM src.events WHERE role IN ('user','assistant')"
+                        ).fetchone(),
+                        db.execute(
+                            "SELECT id,project,cwd,source,updated,state FROM src.sessions ORDER BY id"
+                        ).fetchall(),
+                        db.execute(
+                            "SELECT session,subject,at,line FROM src.activity_dirs ORDER BY session,subject"
+                        ).fetchall(),
+                        db.execute(
+                            "SELECT session,title FROM src.activity_titles ORDER BY session"
+                        ).fetchall(),
+                    ]
+                )
+                if target.is_file():
+                    old = sqlite3.connect(
+                        target.resolve().as_uri() + "?mode=ro&immutable=1", uri=True
+                    )
+                    try:
+                        columns = {
+                            r[1] for r in old.execute("PRAGMA table_info(snapshot)")
+                        }
+                        if "signature" in columns and old.execute(
+                            "SELECT signature FROM snapshot"
+                        ).fetchone() == (signature,):
+                            return
+                    finally:
+                        old.close()
                 scope = (
                     " AND project IN (" + ",".join("?" for _ in allowed) + ")"
                     if allowed
@@ -107,7 +140,8 @@ def publish_snapshot(memory):
                 )
                 db.execute("CREATE UNIQUE INDEX visible_sessions ON sessions(id)")
                 db.execute(
-                    "CREATE TABLE events AS SELECT seq,e.id,session,role,timestamp,e.source,line,substr(text,1,1000) AS text "
+                    "CREATE TABLE events AS SELECT seq,e.id,session,role,timestamp,e.source,line,substr(text,1,4000) AS text, "
+                    "length(text)>4000 AS truncated "
                     "FROM src.events e JOIN sessions s ON e.session=s.id WHERE role IN ('user','assistant')"
                 )
                 db.execute("CREATE INDEX visible_events ON events(session,seq)")
@@ -116,9 +150,12 @@ def publish_snapshot(memory):
                         f"CREATE TABLE {table} AS SELECT a.* FROM src.{table} a JOIN sessions s ON s.id=a.session"
                     )
                     db.execute(f"CREATE INDEX ix_{table} ON {table}(session)")
-                db.execute("CREATE TABLE snapshot(created TEXT, scope TEXT)")
                 db.execute(
-                    "INSERT INTO snapshot VALUES(?,?)", (now(), json.dumps(allowed))
+                    "CREATE TABLE snapshot(created TEXT, scope TEXT, signature TEXT)"
+                )
+                db.execute(
+                    "INSERT INTO snapshot VALUES(?,?,?)",
+                    (now(), json.dumps(allowed), signature),
                 )
                 db.commit()
             finally:
@@ -153,6 +190,23 @@ def open_reader(config):
     except BaseException:
         db.close()
         raise
+
+
+def published_item(reader, identifier):
+    """Only visible evidence that the activity publisher actually included."""
+    for table, kind in (("events", "event"), ("sessions", "session")):
+        row = reader.db.execute(
+            f"SELECT * FROM {table} WHERE id=?", (identifier,)
+        ).fetchone()
+        if row:
+            return {
+                "type": kind,
+                **dict(row),
+                "published_snapshot_at": reader.activity_snapshot_at,
+            }
+    raise ValueError(
+        "ID outside the published activity snapshot; primary database is unavailable"
+    )
 
 
 def words(text):

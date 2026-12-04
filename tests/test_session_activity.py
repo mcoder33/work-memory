@@ -31,6 +31,18 @@ class ActivityTest(unittest.TestCase):
                 reader = activity.open_reader(self.config)
                 try:
                     self.assertTrue(reader.activity_snapshot_at)
+                    item = activity.lookup(reader, "papaya go")[0]
+                    self.assertEqual(
+                        activity.published_item(reader, item["last_event"]["id"])[
+                            "text"
+                        ],
+                        "Новый вывод",
+                    )
+                    self.assertEqual(
+                        activity.published_item(reader, item["id"])["type"], "session"
+                    )
+                    with self.assertRaises(ValueError):
+                        activity.published_item(reader, "unrelated-private-knowledge")
                     self.assertEqual(
                         activity.lookup(reader, "papaya go")[0]["last_event"]["text"],
                         "Новый вывод",

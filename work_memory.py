@@ -1310,7 +1310,7 @@ def main(argv=None):
             from peer_inbox import peer_command
             output(peer_command(config, args))
             return 0
-        if is_read and args.command == "sessions":
+        if is_read and args.command in ("sessions","show"):
             from session_activity import open_reader
             memory = open_reader(config)
         else:
@@ -1323,7 +1323,11 @@ def main(argv=None):
             elif args.command == "recover":
                 output(memory.status())  # Construction already replays committed file intents.
             elif args.command == "show":
-                output(memory.show(args.id))
+                if hasattr(memory,"activity_snapshot_at"):
+                    from session_activity import published_item
+                    output(published_item(memory,args.id))
+                else:
+                    output(memory.show(args.id))
             elif args.command == "checkpoint":
                 output(memory.checkpoint(args.session, args.text_file.read_text(), args.artifact))
             elif args.command == "reindex":

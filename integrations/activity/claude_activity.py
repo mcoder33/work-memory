@@ -267,10 +267,24 @@ def flush(cfg):
     return added
 
 
-def lookup_mac(cfg, query):
+def mac_lookup_argv(cfg, query):
+    """Read-only WorkMem query on the Mac; no shell, no command from the conversation."""
+    workmem_args = ["--read-only", "sessions", "--limit", "4", "--", query[:500]]
+    bridge = cfg.get("stealthbox_workmem")
+    if bridge:
+        return [
+            bridge["executable"],
+            "workmem",
+            "--config",
+            bridge["config"],
+            "--timeout",
+            "12s",
+            "--",
+            *workmem_args,
+        ]
+    # Earlier installations run the Mac CLI through a placeholder runner checkout.
     runner = cfg["mac_runner"]
-    # No shell, no free-form command or destination from the conversation.
-    argv = [
+    return [
         runner["executable"],
         "run",
         "--config",
@@ -281,15 +295,13 @@ def lookup_mac(cfg, query):
         runner["checkout"],
         "--",
         runner["cli"],
-        "--read-only",
-        "sessions",
-        "--limit",
-        "4",
-        "--",
-        query[:500],
+        *workmem_args,
     ]
+
+
+def lookup_mac(cfg, query):
     proc = subprocess.run(
-        argv,
+        mac_lookup_argv(cfg, query),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -322,7 +334,7 @@ def handle(cfg, payload):
         name != "UserPromptSubmit"
         or not isinstance(query, str)
         or not status_request(query)
-        or not cfg.get("mac_runner")
+        or not (cfg.get("stealthbox_workmem") or cfg.get("mac_runner"))
     ):
         return {}
     try:

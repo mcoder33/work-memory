@@ -13,7 +13,7 @@ sys.path.insert(0, str(REPO))
 from work_memory import atomic_write, digest, durable_directory
 
 
-def install(roots, runner=None):
+def install(roots, runner=None, workmem=None):
     home = Path.home()
     state = home / ".local/share/work-memory/activity"
     config = home / ".config/work-memory/activity.json"
@@ -37,8 +37,14 @@ def install(roots, runner=None):
         transcripts=str(profile / "projects"),
         roots=sorted(set(cfg["roots"]) | {str(p) for p in selected}),
     )
-    if runner:
+    if workmem:
+        # `stealthbox workmem` supersedes the placeholder runner checkout.
+        cfg["stealthbox_workmem"] = workmem
+        cfg.pop("mac_runner", None)
+    elif runner:
+        # Each switch leaves exactly one lookup form for the hook to follow.
         cfg["mac_runner"] = runner
+        cfg.pop("stealthbox_workmem", None)
 
     files = [
         Path(__file__).with_name("claude_activity.py"),
@@ -96,10 +102,18 @@ def install(roots, runner=None):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", action="append", type=Path, required=True)
-    p.add_argument(
+    lookup = p.add_mutually_exclusive_group()
+    lookup.add_argument(
+        "--stealthbox-workmem",
+        nargs=2,
+        metavar=("STEALTHBOX", "CONFIG"),
+        help="query WorkMem on the Mac with `stealthbox workmem`",
+    )
+    lookup.add_argument(
         "--mac-runner",
         nargs=4,
         metavar=("STEALTHBOX", "CONFIG", "CHECKOUT", "MAC_WORKMEM"),
+        help="earlier form: run the Mac CLI through a runner checkout",
     )
     a = p.parse_args()
     runner = (
@@ -107,4 +121,9 @@ if __name__ == "__main__":
         if a.mac_runner
         else None
     )
-    install(a.root, runner)
+    workmem = (
+        dict(zip(("executable", "config"), a.stealthbox_workmem))
+        if a.stealthbox_workmem
+        else None
+    )
+    install(a.root, runner, workmem)

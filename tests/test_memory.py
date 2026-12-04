@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -56,6 +57,94 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(snapshot, {p: p.read_bytes() for p in self.vault.rglob("*.md")})
         self.user("Продолжи поиск")
         self.assertEqual(self.memory.sync()["added_events"], 1)
+
+    def test_project_allowlist_reserves_configured_names_for_registered_roots(self):
+        self.config["include_projects"] = ["pilot", "unmapped"]
+        self.user("Registered root")
+        for sid, cwd in (("unlisted-pilot", "/outside/pilot"), ("unlisted-other", "/outside/unmapped")):
+            self.log = self.source / f"rollout-2026-10-15-{sid}.jsonl"
+            self.write("session_meta", {"id": sid, "cwd": cwd, "source": "vscode", "timestamp": "2026-10-15T00:00:00Z"})
+            self.user(sid)
+        self.assertEqual(self.memory.sync()["added_events"], 2)
+        self.assertEqual(self.memory.show("session-0001")["project"], "pilot")
+        self.assertEqual(self.memory.show("unlisted-other")["project"], "unmapped")
+        with self.assertRaisesRegex(ValueError, "Запись не найдена"):
+            self.memory.show("unlisted-pilot")
+
+    def test_project_allowlist_retains_history_from_previously_unmapped_root(self):
+        from session_activity import lookup
+
+        self.config["projects"] = {}
+        self.log.write_text("")
+        self.write("session_meta", {"id": "session-0001", "cwd": "/outside/pilot", "source": "vscode", "timestamp": "2026-10-15T00:00:00Z"})
+        self.user("TASK-123 previously imported")
+        self.memory.sync()
+        event = dict(self.memory.session_events("session-0001")[0])
+        self.assertEqual(self.memory.show("session-0001")["project"], "pilot")
+        self.memory.close()
+        self.config["projects"] = {"/registered/pilot": "pilot"}
+        self.config["include_projects"] = ["pilot"]
+        self.memory = Memory(self.config)
+        self.user("Appended outside the registered root")
+        self.log = self.source / "rollout-2026-10-15-registered.jsonl"
+        self.write("session_meta", {"id": "session-0002", "cwd": "/registered/pilot", "source": "vscode", "timestamp": "2026-10-15T00:00:00Z"})
+        self.user("TASK-123 registered")
+        self.assertEqual(self.memory.sync()["added_events"], 1)
+        self.assertNotEqual(self.memory.show("session-0001")["project"], "pilot")
+        self.assertEqual(self.memory.show(event["id"]), {"type": "event", **event})
+        self.assertEqual([s["id"] for s in self.memory.task("TASK-123", project="pilot")["sessions"]], ["session-0002"])
+        self.assertEqual([s["id"] for s in lookup(self.memory, "pilot", project="pilot")], ["session-0002"])
+
+    def test_nested_project_registrations_follow_checkout_and_linked_worktree_paths(self):
+        repo = self.root / "umbrella-repo"
+        nested = repo / "payment"
+        nested.mkdir(parents=True)
+        (nested / "fixture.txt").touch()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "payment"], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], check=True)
+        worktree = repo / ".worktree/payment-branch"
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(worktree)], check=True)
+        direct = worktree / "payment/audit"
+        direct.mkdir()
+
+        self.config["projects"] = {str(repo): "umbrella", str(nested): "payments", str(direct): "audit"}
+        self.config["include_projects"] = ["umbrella", "payments", "audit"]
+        for sid, cwd in (
+            ("umbrella-chat", repo), ("payments-chat", nested),
+            ("payments-worktree", worktree / "payment"), ("audit-worktree", direct),
+        ):
+            self.log = self.source / f"rollout-2026-10-15-{sid}.jsonl"
+            self.write("session_meta", {"id": sid, "cwd": str(cwd), "source": "vscode", "timestamp": "2026-10-15T00:00:00Z"})
+            self.user("PAY-101 review")
+        self.memory.sync()
+        for project, expected in (
+            ("umbrella", {"umbrella-chat"}), ("payments", {"payments-chat", "payments-worktree"}),
+            ("audit", {"audit-worktree"}),
+        ):
+            self.assertEqual({s["id"] for s in self.memory.task("PAY-101", project=project)["sessions"]}, expected)
+
+    def test_old_parent_misattribution_is_repaired_with_existing_events_and_alias_changes_are_preserved(self):
+        repo = self.root / "umbrella-repo"
+        nested = repo / "payment"
+        nested.mkdir(parents=True)
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        self.config["projects"] = {str(repo): "umbrella"}
+        self.log.write_text("")
+        self.write("session_meta", {"id": "session-0001", "cwd": str(nested), "source": "vscode", "timestamp": "2026-10-15T00:00:00Z"})
+        self.user("PAY-101 before upgrade")
+        self.memory.sync()
+        original = self.memory.session_events("session-0001")[0]
+        self.assertEqual(self.memory.show("session-0001")["project"], "umbrella")
+
+        for alias, expected in (("payments", "payments"), ("renamed-payments", "payments")):
+            self.memory.close()
+            self.config["projects"] = {str(repo): "umbrella", str(nested): alias}
+            self.memory = Memory(self.config)
+            self.assertEqual(self.memory.sync()["added_events"], 0)
+            self.assertEqual(self.memory.show("session-0001")["project"], expected)
+            self.assertEqual(self.memory.show(original["id"]), {"type": "event", **dict(original)})
 
     def test_partial_line_is_retried(self):
         self.user("Начало")

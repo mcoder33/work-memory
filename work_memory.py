@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 CORE_MODULES = ("work_memory.py", "learning.py", "skill_reflection.py", "task_history.py",
                 "project_mail.py", "peer_inbox.py", "owner_preferences.py", "session_activity.py", "activity_pull.py")
 HOME = Path.home()
@@ -274,6 +274,7 @@ class Memory:
         CREATE TABLE IF NOT EXISTS cursors(
           path TEXT PRIMARY KEY, identity TEXT NOT NULL, offset INTEGER NOT NULL,
           line INTEGER NOT NULL, session TEXT, size INTEGER NOT NULL, mtime INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS cursors_session ON cursors(session);
         CREATE TABLE IF NOT EXISTS sessions(
           id TEXT PRIMARY KEY, project TEXT NOT NULL, cwd TEXT NOT NULL, source TEXT NOT NULL,
           started TEXT NOT NULL, updated TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'unknown',
@@ -285,6 +286,8 @@ class Memory:
         CREATE INDEX IF NOT EXISTS events_session ON events(session,seq);
         CREATE TABLE IF NOT EXISTS activity_dirs(session TEXT NOT NULL REFERENCES sessions(id),subject TEXT NOT NULL,
           at TEXT NOT NULL,line INTEGER NOT NULL,PRIMARY KEY(session,subject));
+        CREATE TABLE IF NOT EXISTS activity_markers(session TEXT NOT NULL REFERENCES sessions(id),line INTEGER NOT NULL,
+          kind TEXT NOT NULL,PRIMARY KEY(session,line));
         CREATE TABLE IF NOT EXISTS activity_titles(session TEXT PRIMARY KEY REFERENCES sessions(id),title TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS interaction_events ON events(seq) WHERE role='interaction';
         CREATE TABLE IF NOT EXISTS project_messages(
@@ -432,29 +435,67 @@ class Memory:
                 self.db.execute("DELETE FROM issues WHERE key IN (?,?)", ("publication:" + label, "conflict:" + label))
 
     def project(self, cwd):
-        cwd = str(Path(cwd).expanduser())
-        original = cwd
-        if cwd in self.project_cache:
-            return self.project_cache[cwd]
-        # Worktrees share a git-common-dir with the main checkout.
-        if Path(cwd).is_dir():
+        return self.project_identity(cwd)[0]
+
+    def project_identity(self, cwd):
+        original = Path(cwd).expanduser()
+        if original in self.project_cache:
+            return self.project_cache[original]
+        project_root = canonical = original
+        if original.is_dir():
             try:
-                git = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                                     capture_output=True, text=True, timeout=3)
+                git = subprocess.run(
+                    ["git", "-C", str(original), "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+                    capture_output=True, text=True, timeout=3,
+                )
                 if git.returncode == 0:
-                    common = Path(git.stdout.strip())
-                    if common.name == ".git":
-                        cwd = str(common.parent)
+                    checkout, common = map(Path, git.stdout.splitlines())
+                    resolved = original.resolve()
+                    if common.name == ".git" and resolved.is_relative_to(checkout):
+                        project_root = common.parent
+                        canonical = project_root / resolved.relative_to(checkout)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        for path, name in sorted(self.config.get("projects", {}).items(), key=lambda x: -len(x[0])):
-            path = str(Path(path).expanduser())
-            if cwd == path or cwd.startswith(path + "/"):
-                self.project_cache[original] = name
-                return name
-        result = Path(cwd).name or "global"
+        registrations = [(Path(root).expanduser(), alias) for root, alias in self.config.get("projects", {}).items()]
+        canonical_registrations = [(root.resolve(), alias) for root, alias in registrations]
+
+        def closest_project(*locations):
+            match = min(
+                ((len(location.relative_to(root).parts), index, alias)
+                 for index, (location, roots) in enumerate(locations)
+                 for root, alias in roots if location.is_relative_to(root)),
+                default=None,
+            )
+            return match[2] if match else None
+
+        name = closest_project((original, registrations), (canonical, canonical_registrations))
+        if name is not None:
+            # The previous resolver dropped a worktree's path within the checkout.
+            old_name = closest_project((project_root, canonical_registrations))
+            result = (name, old_name if old_name != name else None)
+        else:
+            name = project_root.name or "global"
+            # An unmapped basename can identify a project if no registered root owns that alias.
+            if any(alias == name for _, alias in registrations):
+                result = (f"{name}-unregistered-{digest(str(project_root))[:12]}", name)
+            else:
+                result = (name, None)
         self.project_cache[original] = result
         return result
+
+    def repair_project_scopes(self):
+        aliases = sorted(set(self.config.get("projects", {}).values()))
+        if not aliases:
+            return
+        positions = ",".join("?" for _ in aliases)
+        rows = self.db.execute(
+            f"SELECT id,project,cwd FROM sessions s WHERE project IN ({positions}) "
+            "AND EXISTS (SELECT 1 FROM cursors c WHERE c.session=s.id)", aliases
+        ).fetchall()
+        for row in rows:
+            project, old_project = self.project_identity(row["cwd"])
+            if old_project == row["project"]:
+                self.db.execute("UPDATE sessions SET project=? WHERE id=?", (project, row["id"]))
 
     def managed(self, relative, fields, body):
         """Only replace our block. Human edits inside it become a visible conflict."""
@@ -512,7 +553,7 @@ class Memory:
                     continue
                 yield path
 
-    def add_event(self, session, role, text, timestamp, source, line):
+    def add_event(self, session, role, text, timestamp, source, line, relocated_sources=()):
         if role == "interaction":
             clean = json.dumps(redact_fields(text), ensure_ascii=False)
         elif not text.strip():
@@ -521,20 +562,74 @@ class Memory:
             clean = redact(text)
         if len(clean) > MAX_LINE:
             raise ValueError("Событие больше MAX_LINE; сохраните отдельный источник явно")
+        key = digest([session, role, timestamp, clean])[:32]
+        previously_imported = False
         if role != "interaction":
             legacy = digest([session, role, timestamp, bounded(text, self.config.get("event_chars", 6000))])[:32]
-            if self.db.execute("SELECT 1 FROM events WHERE id=?", (legacy,)).fetchone():
-                return  # Preserve IDs of previously imported shortened events.
-        key = digest([session, role, timestamp, clean])[:32]
-        self.db.execute("INSERT OR IGNORE INTO events(id,session,role,text,timestamp,source,line) VALUES(?,?,?,?,?,?,?)",
-                        (key, session, role, clean, timestamp, str(source), line))
+            previously_imported = self.db.execute("SELECT 1 FROM events WHERE id=?", (legacy,)).fetchone()
+            if previously_imported:
+                key = legacy  # Preserve IDs and payloads of previously imported shortened events.
+        if not previously_imported:
+            self.db.execute("INSERT OR IGNORE INTO events(id,session,role,text,timestamp,source,line) VALUES(?,?,?,?,?,?,?)",
+                            (key, session, role, clean, timestamp, str(source), line))
+        if relocated_sources:
+            positions = ",".join("?" for _ in relocated_sources)
+            self.db.execute(f"UPDATE events SET source=?,line=? WHERE id=? AND source IN ({positions})",
+                            (str(source), line, key, *relocated_sources))
+
+    def session_sources(self, session, path, size):
+        rows = self.db.execute(
+            "SELECT s.source,c.path,c.identity FROM sessions s "
+            "LEFT JOIN cursors c ON c.session=s.id AND c.path<>? WHERE s.id=?",
+            (path, session),
+        ).fetchall()
+        if not rows:
+            return None, path, ()
+        stored_source = rows[0]["source"]
+        others = {row["path"]: row["identity"] for row in rows if row["path"] is not None}
+        sizes = {path: size}
+        missing = set()
+        for other, identity in others.items():
+            try:
+                info = Path(other).stat()
+            except (FileNotFoundError, NotADirectoryError):
+                missing.add(other)
+                continue
+            if f"{info.st_dev}:{info.st_ino}" == identity:
+                sizes[other] = info.st_size
+        # Codex logs append to the same file. A longer copy may contain the next turn.
+        longest = max(sizes.values())
+        leading = [source for source, length in sizes.items() if length == longest]
+        primary = stored_source if stored_source in leading else leading[0]
+        if len(leading) > 1:
+            # Previous versions could select the archive while the recorded events still belonged to the original.
+            positions = ",".join("?" for _ in leading)
+            first = self.db.execute(
+                f"SELECT source FROM events WHERE session=? AND source IN ({positions}) ORDER BY seq LIMIT 1",
+                (session, *leading),
+            ).fetchone()
+            if first:
+                primary = first["source"]
+        previous = set(others) if primary == path and stored_source != path else missing
+        return stored_source, primary, tuple(previous)
 
     def ingest(self, path):
+        from session_activity import record
+
         stat = path.stat()
         identity = f"{stat.st_dev}:{stat.st_ino}"
-        cursor = self.db.execute("SELECT * FROM cursors WHERE path=?", (str(path),)).fetchone()
-        if cursor and cursor["identity"] == identity and cursor["size"] == stat.st_size and cursor["mtime"] == stat.st_mtime_ns:
-            return 0
+        source_path = str(path)
+        cursor = self.db.execute("SELECT * FROM cursors WHERE path=?", (source_path,)).fetchone()
+        if cursor:
+            stored_source, primary, relocated_sources = self.session_sources(cursor["session"], source_path, stat.st_size)
+        # A header marker identifies cursors that already recorded native turn boundaries.
+        has_activity_markers = cursor and self.db.execute(
+            "SELECT 1 FROM activity_markers WHERE session=? AND line=1", (cursor["session"],)
+        ).fetchone()
+        if (cursor and cursor["identity"] == identity and cursor["size"] == stat.st_size
+                and cursor["mtime"] == stat.st_mtime_ns):
+            if primary != source_path or (stored_source == source_path and has_activity_markers and not relocated_sources):
+                return 0
         with path.open("rb") as stream:
             first = stream.readline(MAX_LINE + 1)
             try:
@@ -557,14 +652,22 @@ class Memory:
             allowed = self.config.get("include_projects", [])
             if allowed and project not in allowed:
                 return 0
+            if not cursor or cursor["session"] != sid:
+                stored_source, primary, relocated_sources = self.session_sources(sid, source_path, stat.st_size)
+            if primary != source_path:
+                return 0
             stamp = meta.get("timestamp", now())
             self.db.execute("INSERT INTO sessions(id,project,cwd,source,started,updated,forked_from) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET source=excluded.source",
-                            (sid, project, cwd, str(path), stamp, stamp, meta.get("forked_from_id")))
+                            (sid, project, cwd, source_path, stamp, stamp, meta.get("forked_from_id")))
             offset, line_no = len(first), 1
-            if cursor and cursor["identity"] == identity and cursor["offset"] <= stat.st_size and cursor["session"] == sid:
+            if (cursor and cursor["identity"] == identity and cursor["offset"] <= stat.st_size
+                    and cursor["session"] == sid and has_activity_markers and not relocated_sources
+                    and stored_source == source_path):
                 offset, line_no = cursor["offset"], cursor["line"]
-            elif cursor:
+            else:
                 self.db.execute("DELETE FROM activity_dirs WHERE session=?", (sid,))
+                self.db.execute("DELETE FROM activity_markers WHERE session=?", (sid,))
+                record(self.db, sid, header, stamp, 1)
             stream.seek(offset)
             service = self.db.execute("SELECT active FROM service_turns WHERE session=?", (sid,)).fetchone()
             service = bool(service[0]) if service and offset > len(first) else False
@@ -596,7 +699,6 @@ class Memory:
                 payload = item.get("payload", {})
                 timestamp = item.get("timestamp", stamp)
                 if item.get("type") in ("turn_context","response_item","event_msg"):
-                    from session_activity import record
                     record(self.db, sid, item, timestamp, line_no)
                 # Ignore nested session_meta from copied fork history: first header owns the file.
                 if item.get("type") == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
@@ -609,14 +711,14 @@ class Memory:
                     elif any(not self.injected(t) for t in texts):
                         service = False
                     if incoming_service:
-                        self.add_event(sid, "system", "\n\n".join(texts), timestamp, path, line_no)
+                        self.add_event(sid, "system", "\n\n".join(texts), timestamp, path, line_no, relocated_sources)
                     for part in payload.get("content", []):
                         text = part.get("text", "")
                         if service or part.get("type") not in ("input_text", "text") or self.injected(text):
                             continue
                         parts.append(text)
                     if parts:
-                        self.add_event(sid, "user", "\n\n".join(parts), timestamp, path, line_no)
+                        self.add_event(sid, "user", "\n\n".join(parts), timestamp, path, line_no, relocated_sources)
                         if source == "claude_activity":
                             self.db.execute("UPDATE sessions SET state='running',updated=? WHERE id=? AND updated<=?",
                                             (timestamp,sid,timestamp))
@@ -626,19 +728,24 @@ class Memory:
                         data = payload.get("interaction")
                         if (isinstance(data, dict) and isinstance(data.get("origin"), dict)
                                 and data.get("kind") in ("question", "answer", "skipped")):
-                            self.add_event(sid, "interaction", data, timestamp, path, line_no)
+                            self.add_event(sid, "interaction", data, timestamp, path, line_no, relocated_sources)
                     if kind in ("task_started", "task_complete", "turn_aborted"):
                         state = {"task_started": "running", "task_complete": "completed", "turn_aborted": "interrupted"}[kind]
                         self.db.execute("UPDATE sessions SET state=?,updated=? WHERE id=? AND updated<=?", (state, timestamp, sid, timestamp))
                     if kind == "task_complete" and isinstance(payload.get("last_agent_message"), str):
-                        self.add_event(sid, "system" if service else "assistant", payload["last_agent_message"], timestamp, path, line_no)
+                        self.add_event(sid, "system" if service else "assistant", payload["last_agent_message"], timestamp, path, line_no, relocated_sources)
                     if kind == "workmem_visible_reply" and source == "claude_activity" and isinstance(payload.get("last_agent_message"),str):
-                        self.add_event(sid, "assistant", payload["last_agent_message"], timestamp, path, line_no)
+                        self.add_event(sid, "assistant", payload["last_agent_message"], timestamp, path, line_no, relocated_sources)
                         self.db.execute("UPDATE sessions SET state='running',updated=? WHERE id=? AND updated<=?",
                                         (timestamp,sid,timestamp))
             self.db.execute("INSERT OR REPLACE INTO service_turns VALUES(?,?)", (sid, int(service)))
             self.db.execute("INSERT OR REPLACE INTO cursors VALUES(?,?,?,?,?,?,?)",
-                            (str(path), identity, stream.tell(), line_no, sid, stat.st_size, stat.st_mtime_ns))
+                            (source_path, identity, stream.tell(), line_no, sid, stat.st_size, stat.st_mtime_ns))
+            for relocated in relocated_sources:
+                if not Path(relocated).exists():
+                    self.db.execute("DELETE FROM cursors WHERE path=? AND session=? AND NOT EXISTS "
+                                    "(SELECT 1 FROM events WHERE session=? AND source=?)",
+                                    (relocated, sid, sid, relocated))
             return self.db.total_changes - before
 
     @staticmethod
@@ -909,6 +1016,7 @@ class Memory:
                     self.ingest(path)
                 except (OSError, ValueError) as exc:
                     self.issue("read:" + str(path), str(exc))
+            self.repair_project_scopes()
             self.render_sessions()
             self.render_knowledge()
             self.render_working()

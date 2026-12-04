@@ -1,8 +1,14 @@
 import importlib.util
 import json
+import shlex
+import sqlite3
+import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import owner_preferences
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "integrations/antigravity/hooks/antigravity_hook.py"
@@ -43,3 +49,50 @@ class InteractionTest(unittest.TestCase):
             rows[2]["content"] = "A1: Янтарь"
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))
             self.assertEqual(adapter.parse_transcript(path)[2][3]["kind"], "answer")
+
+    def test_owner_collects_late_native_prompt_even_after_a_new_user_turn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = root/"owner.json"
+            owner_cfg = {"store": str(root/"authority"), "cache": str(root/"cache"), "enabled_at": "2020-01-01"}
+            owner.write_text(json.dumps(owner_cfg))
+            project = root/"config.json"
+            project.write_text(json.dumps({"state": str(root/"state"), "owner_preferences": str(owner)}))
+            script = root/".local/bin/workmem-owner"
+            script.parent.mkdir(parents=True)
+            script.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, owner_preferences.__file__]) + ' "$@"\n')
+            script.chmod(0o700)
+            path = root/"transcript.jsonl"
+            sid = "antigravity-native-late-abc"
+            quote = "Запомни, когда я говорю пряность, я имею в виду кардамон"
+            unrelated = "Следующий обычный вопрос"
+            payload = {"conversationId": sid, "cwd": str(root), "transcriptPath": str(path)}
+
+            def append(step, text):
+                row = {"step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                       "created_at": f"2026-12-04T09:00:0{step}Z", "content": text}
+                with path.open("a") as f:
+                    f.write(json.dumps(row) + "\n")
+
+            def handle(event, prompt=""):
+                return adapter.handle(dict(payload, hookEventName=event, lastUserInput=prompt), project, root/"unused-cli")
+
+            with (patch.object(adapter.Path, "home", return_value=root),
+                  patch.object(adapter, "run_sync"), patch.object(adapter, "build_context", return_value="")):
+                append(1, "Начальный вопрос")
+                handle("SessionStart")
+                handle("PreInvocation", quote)
+                handle("Stop", quote)
+                self.assertEqual(owner_preferences.exchange(root/"authority", []), [])
+                append(2, quote)
+                append(3, unrelated)
+                with patch.object(adapter.subprocess, "run", side_effect=OSError("owner adapter offline")):
+                    handle("PreInvocation", unrelated)
+                self.assertEqual(owner_preferences.exchange(root/"authority", []), [])
+                self.assertEqual(handle("PreInvocation", unrelated), {})
+                handle("Stop", unrelated)
+                handle("SessionStart")
+            records = owner_preferences.exchange(root/"authority", [])
+            self.assertEqual([(r["source_id"], r["quote"]) for r in records], [("step:2", quote)])
+            with sqlite3.connect(root/"authority/state/memory.sqlite3") as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM applied_operations").fetchone()[0], 1)

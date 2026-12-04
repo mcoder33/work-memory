@@ -90,6 +90,12 @@ class InstallTest(unittest.TestCase):
         self.run_install("--runtime-only", "--antigravity")
         self.assertEqual(cfg, json.loads(self.config.read_text()))
 
+    def test_reassigning_mail_route_removes_retired_local_session(self):
+        for sid, name in (("session-old", "review"), ("session-other", "writer"), ("session-new", "review")):
+            self.run_install("--runtime-only", "--peer-route", "pilot", sid, "test-host", "remote-pilot", name)
+        routes = json.loads(self.config.read_text())["remote_inboxes"]["pilot"]
+        self.assertEqual(set(routes), {"session-new", "session-other"})
+
     def test_enrol_activity_creates_only_sanitized_source_idempotently(self):
         for _ in range(2):
             self.run_install("--runtime-only","--activity-host","work-vm","--agent-instructions")

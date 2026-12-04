@@ -98,7 +98,7 @@ def publish_snapshot(memory):
                 # Visible event payloads are append-only. A role migration changes the seq aggregate.
                 signature = digest(
                     [
-                        2,
+                        3,
                         allowed,
                         db.execute(
                             "SELECT count(*),max(seq),sum(seq) FROM src.events WHERE role IN ('user','assistant')"
@@ -108,6 +108,9 @@ def publish_snapshot(memory):
                         ).fetchall(),
                         db.execute(
                             "SELECT session,subject,at,line FROM src.activity_dirs ORDER BY session,subject"
+                        ).fetchall(),
+                        db.execute(
+                            "SELECT session,line,kind FROM src.activity_markers ORDER BY session,line"
                         ).fetchall(),
                         db.execute(
                             "SELECT session,title FROM src.activity_titles ORDER BY session"
@@ -145,7 +148,7 @@ def publish_snapshot(memory):
                     "FROM src.events e JOIN sessions s ON e.session=s.id WHERE role IN ('user','assistant')"
                 )
                 db.execute("CREATE INDEX visible_events ON events(session,seq)")
-                for table in ("activity_dirs", "activity_titles"):
+                for table in ("activity_dirs", "activity_markers", "activity_titles"):
                     db.execute(
                         f"CREATE TABLE {table} AS SELECT a.* FROM src.{table} a JOIN sessions s ON s.id=a.session"
                     )
@@ -278,6 +281,15 @@ def literal_workdirs(body):
 def record(db, sid, row, stamp, line):
     p = row.get("payload") or {}
     typ = row.get("type")
+    kind = p.get("type") if typ == "event_msg" else typ
+    if (
+        (line == 1 and typ == "session_meta")
+        or typ == "turn_context"
+        or (typ == "event_msg" and kind in ("task_started", "task_complete", "turn_aborted"))
+    ):
+        db.execute(
+            "INSERT OR REPLACE INTO activity_markers VALUES(?,?,?)", (sid, line, kind)
+        )
     dirs = []
     if typ == "turn_context":
         dirs = [p.get("cwd")]
@@ -360,6 +372,8 @@ def backfill(memory, days=None, titles=None):
             ):
                 continue
             memory.db.execute("DELETE FROM activity_dirs WHERE session=?", (sid,))
+            memory.db.execute("DELETE FROM activity_markers WHERE session=?", (sid,))
+            record(memory.db, sid, meta, payload.get("timestamp", ""), 1)
             num = 1
             while True:
                 raw = f.readline(MAX_LINE + 1)
@@ -372,7 +386,10 @@ def backfill(memory, days=None, titles=None):
                     continue
                 if not raw.endswith(b"\n") or not any(
                     k in raw
-                    for k in (b"workdir", b"turn_context", b"thread_name_updated")
+                    for k in (
+                        b"workdir", b"turn_context", b"thread_name_updated",
+                        b"task_started", b"task_complete", b"turn_aborted",
+                    )
                 ):
                     continue
                 try:
@@ -409,23 +426,45 @@ def backfill(memory, days=None, titles=None):
 
 def workdir_turn(db, session, line):
     """Evidence from the turn which actually supplied the matching workdir."""
-    args = (session["id"], session["source"], line)
+    sid = session["id"]
+    previous = db.execute(
+        "SELECT MAX(line) FROM activity_markers WHERE session=? AND line<? AND kind!='turn_context'",
+        (sid, line),
+    ).fetchone()[0]
+    following = db.execute(
+        "SELECT line,kind FROM activity_markers WHERE session=? AND line>? AND kind!='turn_context' "
+        "ORDER BY line LIMIT 1", (sid, line),
+    ).fetchone()
+    if previous is None:
+        return None  # No native markers indexed for this session yet.
+    # task_complete may contain the turn's final answer on the same line.
+    end = following["line"] + (following["kind"] == "task_complete") if following else 2**63 - 1
+    args = (sid, session["source"])
+    user_events = "SELECT id,timestamp,role,text,line FROM events WHERE session=? AND source=? AND role='user'"
+    user = db.execute(
+        user_events + " AND line>? AND line<=? ORDER BY line DESC LIMIT 1",
+        (*args, previous, line),
+    ).fetchone()
+    if not user and db.execute(
+        "SELECT 1 FROM activity_markers WHERE session=? AND line=? AND kind='turn_context'",
+        (sid, line),
+    ).fetchone():
+        # Codex may record context before the user message of an already started turn.
+        user = db.execute(
+            user_events + " AND line>? AND line<? ORDER BY line LIMIT 1", (*args, line, end),
+        ).fetchone()
+    if not user:
+        return None
     next_user = db.execute(
         "SELECT MIN(line) FROM events WHERE session=? AND source=? AND role='user' AND line>?",
-        args,
+        (*args, user["line"]),
     ).fetchone()[0]
-    result = db.execute(
+    answer = db.execute(
         "SELECT id,timestamp,role,text FROM events WHERE session=? AND source=? "
         "AND line>? AND line<? AND role='assistant' ORDER BY line DESC LIMIT 1",
-        (*args, next_user if next_user is not None else 2**63 - 1),
+        (*args, max(user["line"], line), min(end, next_user) if next_user is not None else end),
     ).fetchone()
-    if result is None:
-        result = db.execute(
-            "SELECT id,timestamp,role,text FROM events WHERE session=? AND source=? "
-            "AND line<=? AND role='user' ORDER BY line DESC LIMIT 1",
-            args,
-        ).fetchone()
-    return dict(result) if result else None
+    return dict(answer) if answer else {key: user[key] for key in ("id", "timestamp", "role", "text")}
 
 
 def lookup(memory, query, project=None, client=None, limit=8):
@@ -463,7 +502,7 @@ def lookup(memory, query, project=None, client=None, limit=8):
     tables = {
         r[0]
         for r in memory.db.execute(
-            "SELECT name FROM sqlite_schema WHERE name IN ('activity_dirs','activity_titles')"
+            "SELECT name FROM sqlite_schema WHERE name IN ('activity_dirs','activity_markers','activity_titles')"
         )
     }
     title_select = (
@@ -505,7 +544,8 @@ def lookup(memory, query, project=None, client=None, limit=8):
                     match = "workdir"
                     at = d["at"]
                     evidence = {"subject": d["subject"], "line": d["line"]}
-                    subject_event = workdir_turn(memory.db, s, d["line"])
+                    if "activity_markers" in tables:
+                        subject_event = workdir_turn(memory.db, s, d["line"])
                     break
         if not match and (
             matches(s["project"]) or matches(directory_subject(s["cwd"]))

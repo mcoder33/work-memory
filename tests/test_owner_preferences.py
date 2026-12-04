@@ -9,6 +9,33 @@ import owner_preferences as prefs
 
 
 class OwnerPreferencesTest(unittest.TestCase):
+    def test_syncs_new_and_existing_owner_sessions_with_openable_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            event = {"client":"claude","session":"native-abc","source_id":"event-01",
+                     "quote":"Запомни, я предпочитаю зелёный цвет","timestamp":"2026-12-04T10:00:00Z"}
+            prefs.exchange(root,[event])
+            cfg = {"state":str(root/"state"),"vault":str(root/"vault"),"sources":[],"since":"1970-01-01"}
+            memory = prefs.Memory(cfg)
+            try:
+                memory.sync()
+                row = memory.db.execute("SELECT id,source,line FROM events").fetchone()
+                self.assertEqual(json.loads(Path(row["source"]).read_text().splitlines()[row["line"]-1])["source_id"],"event-01")
+                with memory.db:
+                    memory.db.execute("UPDATE sessions SET source='claude:native-abc/event-01'")
+                    memory.db.execute("UPDATE events SET source='claude:native-abc/event-01',line=1")
+            finally:
+                memory.close()
+            memory = prefs.Memory(cfg)
+            try:
+                memory.sync()
+                fixed=memory.show(row["id"])
+                self.assertTrue(Path(fixed["source"]).is_file())
+                self.assertEqual(fixed["text"],event["quote"])
+                self.assertEqual(len(Path(fixed["source"]).read_text().splitlines()),1)
+            finally:
+                memory.close()
+
     def test_pending_write_is_retried_after_disconnection(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

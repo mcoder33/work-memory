@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 HOME = Path.home()
 DEFAULT_CONFIG = HOME / ".config/work-memory/config.json"
 MAX_LINE = 8 * 1024 * 1024
@@ -317,6 +317,9 @@ class Memory:
         self.reflection = SkillReflection(self)
         # Keep old IDs/quotes for audit, but withdraw the false user attribution.
         with self.lock(), self.db:
+            if self.db.execute("SELECT 1 FROM sessions WHERE id GLOB 'owner-*' AND substr(source,1,1)!='/' LIMIT 1").fetchone():
+                from owner_preferences import migrate_sources
+                migrate_sources(self)
             for row in self.db.execute("SELECT id,text FROM events WHERE role='user'").fetchall():
                 if self.injected(row["text"]):
                     self.db.execute("UPDATE events SET role='system' WHERE id=?", (row["id"],))

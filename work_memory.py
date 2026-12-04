@@ -915,6 +915,9 @@ class Memory:
             self.learning.render()
             self.reflection.render()
             added = self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0] - before
+        if self.config.get("activity_host"):
+            from session_activity import publish_snapshot
+            publish_snapshot(self)
         return {"added_events": added, **({"activity_import": imported} if imported else {}), **self.status()}
 
     def status(self):
@@ -1307,7 +1310,11 @@ def main(argv=None):
             from peer_inbox import peer_command
             output(peer_command(config, args))
             return 0
-        memory = Memory.read_snapshot(config) if is_read else Memory(config)
+        if is_read and args.command == "sessions":
+            from session_activity import open_reader
+            memory = open_reader(config)
+        else:
+            memory = Memory.read_snapshot(config) if is_read else Memory(config)
         try:
             if args.command == "sync":
                 output(memory.sync())
@@ -1347,10 +1354,12 @@ def main(argv=None):
                     freshness = memory.sync(force_activity=True).get("activity_import")
                 output({"sessions":lookup(memory,args.query,args.project,args.agent,max(1,min(args.limit,50))),
                         "remote_snapshot":freshness,
+                        "published_snapshot_at":getattr(memory,"activity_snapshot_at",None),
                         "state_basis":"last observed turn; not a process heartbeat"})
             elif args.command == "index-activity":
-                from session_activity import backfill
+                from session_activity import backfill, publish_snapshot
                 output(backfill(memory,args.days,args.titles))
+                publish_snapshot(memory)
             elif args.command.startswith("mail-"):
                 from project_mail import dispatch
                 output(dispatch(memory, args))

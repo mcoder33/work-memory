@@ -6,6 +6,57 @@ import session_activity as activity
 
 
 class ActivityTest(unittest.TestCase):
+    def test_published_snapshot_is_complete_atomic_and_owner_scoped(self):
+        from unittest.mock import patch
+        import sqlite3
+
+        self.user("Обсуди papaya-go")
+        self.final("Первый вывод")
+        self.memory.sync()
+        activity.publish_snapshot(self.memory)
+        with patch.object(
+            type(self.memory),
+            "read_snapshot",
+            side_effect=sqlite3.OperationalError("unable to open database file"),
+        ):
+            old = activity.open_reader(self.config)
+            try:
+                self.final("Новый вывод")
+                self.memory.sync()
+                activity.publish_snapshot(self.memory)
+                self.assertEqual(
+                    activity.lookup(old, "papaya go")[0]["last_event"]["text"],
+                    "Первый вывод",
+                )
+                reader = activity.open_reader(self.config)
+                try:
+                    self.assertTrue(reader.activity_snapshot_at)
+                    self.assertEqual(
+                        activity.lookup(reader, "papaya go")[0]["last_event"]["text"],
+                        "Новый вывод",
+                    )
+                    self.assertFalse(
+                        reader.db.execute(
+                            "SELECT 1 FROM sqlite_schema WHERE name='knowledge'"
+                        ).fetchone()
+                    )
+                finally:
+                    reader.db.close()
+            finally:
+                old.db.close()
+            self.config["include_projects"] = ["other"]
+            activity.publish_snapshot(self.memory)
+            restricted = activity.open_reader(self.config)
+            try:
+                self.assertEqual(
+                    restricted.db.execute("SELECT count(*) FROM sessions").fetchone()[
+                        0
+                    ],
+                    0,
+                )
+            finally:
+                restricted.db.close()
+
     setUp = test_memory.MemoryTest.setUp
     tearDown = test_memory.MemoryTest.tearDown
     write = test_memory.MemoryTest.write

@@ -2,6 +2,9 @@
 
 import datetime as dt
 import json
+import sqlite3
+import tempfile
+from types import SimpleNamespace
 from pathlib import Path
 import re
 import unicodedata
@@ -68,6 +71,88 @@ ACTION = re.compile(
 
 def status_request(text):
     return bool(STATUS_INTENT.search(text) and ACTION.search(text))
+
+
+def publish_snapshot(memory):
+    """Publish a sealed, reduced database. Never use immutable mode on the live WAL."""
+    from work_memory import now, sync_directory
+
+    target = memory.state / "activity-snapshot.sqlite3"
+    allowed = sorted(memory.config.get("include_projects", []))
+    with (
+        memory.lock(),
+        tempfile.NamedTemporaryFile(dir=memory.state, delete=False) as marker,
+    ):
+        tmp = Path(marker.name)
+        try:
+            db = sqlite3.connect(tmp.resolve().as_uri(), uri=True)
+            try:
+                db.execute(
+                    "ATTACH DATABASE ? AS src",
+                    (
+                        (memory.state / "memory.sqlite3").resolve().as_uri()
+                        + "?mode=ro",
+                    ),
+                )
+                db.execute("BEGIN")
+                scope = (
+                    " AND project IN (" + ",".join("?" for _ in allowed) + ")"
+                    if allowed
+                    else ""
+                )
+                db.execute(
+                    "CREATE TABLE sessions AS SELECT id,project,cwd,source,updated,state FROM src.sessions "
+                    "WHERE id NOT GLOB 'owner-*'" + scope,
+                    allowed,
+                )
+                db.execute("CREATE UNIQUE INDEX visible_sessions ON sessions(id)")
+                db.execute(
+                    "CREATE TABLE events AS SELECT seq,e.id,session,role,timestamp,e.source,line,substr(text,1,1000) AS text "
+                    "FROM src.events e JOIN sessions s ON e.session=s.id WHERE role IN ('user','assistant')"
+                )
+                db.execute("CREATE INDEX visible_events ON events(session,seq)")
+                for table in ("activity_dirs", "activity_titles"):
+                    db.execute(
+                        f"CREATE TABLE {table} AS SELECT a.* FROM src.{table} a JOIN sessions s ON s.id=a.session"
+                    )
+                    db.execute(f"CREATE INDEX ix_{table} ON {table}(session)")
+                db.execute("CREATE TABLE snapshot(created TEXT, scope TEXT)")
+                db.execute(
+                    "INSERT INTO snapshot VALUES(?,?)", (now(), json.dumps(allowed))
+                )
+                db.commit()
+            finally:
+                db.close()
+            tmp.replace(target)
+            sync_directory(target.parent)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def open_reader(config):
+    from work_memory import Memory
+
+    try:
+        return Memory.read_snapshot(config)
+    except sqlite3.OperationalError as exc:
+        state = Path(config["state"])
+        path = state / "activity-snapshot.sqlite3"
+        if not path.is_file() or not any(
+            s in str(exc).lower() for s in ("unable to open", "readonly", "read-only")
+        ):
+            raise
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+    try:
+        db.row_factory = sqlite3.Row
+        meta = db.execute("SELECT created,scope FROM snapshot").fetchone()
+        if json.loads(meta["scope"]) != sorted(config.get("include_projects", [])):
+            raise ValueError("activity snapshot scope changed; refresh it first")
+        return SimpleNamespace(
+            db=db, config=config, state=state, activity_snapshot_at=meta["created"]
+        )
+    except BaseException:
+        db.close()
+        raise
 
 
 def words(text):

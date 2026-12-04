@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 import unittest
@@ -161,6 +162,11 @@ print(json.dumps({'type':'item.completed','item':{'type':'error','message':'Nonf
             result = install(self.config, {'codex':'/test/codex'})
         self.assertEqual(hook.read_text(),'{"original":true}')
         self.assertTrue(Path(result['cli']).exists())
+        self.user('Check the installed runtime')
+        installed = subprocess.run([result['cli'], 'run', '--dry-run', '--allow-active', '--session', 'session-0001'],
+                                   cwd=home, env={**os.environ, 'PYTHONPATH': ''}, capture_output=True, text=True)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertEqual(json.loads(installed.stdout)['status'], 'ready')
         import plistlib
         job=plistlib.loads(Path(result['plist']).read_bytes())
         self.assertEqual(job['StartInterval'],3600)

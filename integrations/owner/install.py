@@ -11,9 +11,7 @@ import sys
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
-from work_memory import atomic_write, digest
-
-MODULES = ("owner_preferences.py","work_memory.py","learning.py","skill_reflection.py","project_mail.py","peer_inbox.py","task_history.py","session_activity.py","activity_pull.py")
+from work_memory import CORE_MODULES, atomic_write, digest
 RULE = """
 ## Личные предпочтения владельца WorkMem
 
@@ -53,9 +51,9 @@ def install(args):
         if config.get("include_projects"):
             raise ValueError("use a personal profile, not a project-restricted mirror")
         settings["mirror"] = str(mirror)
-    revision = digest([(REPO/f).read_text() for f in MODULES])[:16]
+    revision = digest([(REPO/f).read_text() for f in CORE_MODULES])[:16]
     runtime = storage / "owner-runtime" / revision
-    for f in MODULES:
+    for f in CORE_MODULES:
         put(runtime/f, (REPO/f).read_text())
     entry = runtime/"owner_preferences.py"
     wrapper = home/".local/bin/workmem-owner"

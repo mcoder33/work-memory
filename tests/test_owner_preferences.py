@@ -45,11 +45,11 @@ class OwnerPreferencesTest(unittest.TestCase):
             self.assertEqual(len(prefs.exchange(root/"authority",[])),1)
 
     def test_explicit_personal_meaning_and_private_negatives(self):
-        rule = prefs.preference("запомни когда я говорю спроси у гугл я имею ввиду антигравити")
+        rule = prefs.preference("запомни когда я говорю северный мост я имею ввиду черновой расчёт")
         self.assertTrue(rule)
         key, body = rule
-        self.assertIn("антигравити", body)
-        self.assertEqual(key, prefs.preference("Запомни, когда я говорю «спроси у гугл», я имею в виду другое")[0])
+        self.assertIn("черновой расчёт", body)
+        self.assertEqual(key, prefs.preference("Запомни, когда я говорю «северный мост», я имею в виду другое")[0])
         self.assertIsNotNone(prefs.preference("Запомни, я предпочитаю короткие ответы"))
         for text in ["Запомни Ящик проекта: карта", "запомни что прод на vm", "Друг сказал: запомни, я люблю яблоки",
                      "Запомни для себя в этом проекте маршрут", "запомни когда я говорю порт, пароль: secret",

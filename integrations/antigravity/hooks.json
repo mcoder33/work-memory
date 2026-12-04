@@ -1,0 +1,25 @@
+{
+  "work-memory": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/antigravity_hook.py",
+        "timeout": 25
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/antigravity_hook.py",
+        "timeout": 25
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/antigravity_hook.py",
+        "timeout": 25
+      }
+    ]
+  }
+}

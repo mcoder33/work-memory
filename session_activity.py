@@ -268,6 +268,27 @@ def backfill(memory, days=None, titles=None):
     return {"files_checked": count}
 
 
+def workdir_turn(db, session, line):
+    """Evidence from the turn which actually supplied the matching workdir."""
+    args = (session["id"], session["source"], line)
+    next_user = db.execute(
+        "SELECT MIN(line) FROM events WHERE session=? AND source=? AND role='user' AND line>?",
+        args,
+    ).fetchone()[0]
+    result = db.execute(
+        "SELECT id,timestamp,role,text FROM events WHERE session=? AND source=? "
+        "AND line>? AND line<? AND role='assistant' ORDER BY line DESC LIMIT 1",
+        (*args, next_user if next_user is not None else 2**63 - 1),
+    ).fetchone()
+    if result is None:
+        result = db.execute(
+            "SELECT id,timestamp,role,text FROM events WHERE session=? AND source=? "
+            "AND line<=? AND role='user' ORDER BY line DESC LIMIT 1",
+            args,
+        ).fetchone()
+    return dict(result) if result else None
+
+
 def lookup(memory, query, project=None, client=None, limit=8):
     if client is None and status_request(query):
         agents = [
@@ -335,6 +356,7 @@ def lookup(memory, query, project=None, client=None, limit=8):
         match = None
         at = None
         evidence = None
+        subject_event = None
         if "activity_dirs" in tables:
             for d in memory.db.execute(
                 "SELECT subject,at,line FROM activity_dirs WHERE session=? ORDER BY julianday(at) DESC",
@@ -344,6 +366,7 @@ def lookup(memory, query, project=None, client=None, limit=8):
                     match = "workdir"
                     at = d["at"]
                     evidence = {"subject": d["subject"], "line": d["line"]}
+                    subject_event = workdir_turn(memory.db, s, d["line"])
                     break
         if not match and (
             matches(s["project"]) or matches(directory_subject(s["cwd"]))
@@ -357,7 +380,7 @@ def lookup(memory, query, project=None, client=None, limit=8):
             seed = needle.split()[0]
             original = query_words[0]
             for e in memory.db.execute(
-                "SELECT id,timestamp,text FROM events WHERE session=? AND role IN ('user','assistant') "
+                "SELECT id,timestamp,role,text FROM events WHERE session=? AND role IN ('user','assistant') "
                 "AND (instr(lower(text),?) OR instr(text,?) OR instr(text,?) OR instr(text,?)) "
                 "ORDER BY julianday(timestamp) DESC,seq DESC",
                 (s["id"], seed, original, original.capitalize(), original.upper()),
@@ -366,6 +389,7 @@ def lookup(memory, query, project=None, client=None, limit=8):
                     match = "mention"
                     at = e["timestamp"]
                     evidence = {"event_id": e["id"]}
+                    subject_event = dict(e)
                     break
         if not match:
             continue
@@ -377,6 +401,10 @@ def lookup(memory, query, project=None, client=None, limit=8):
         last = dict(latest) if latest else None
         if last:
             last["text"] = last["text"][:450]
+        if match in ("workspace", "title"):
+            subject_event = last
+        if subject_event:
+            subject_event["text"] = subject_event["text"][:450]
         results.append(
             {
                 "id": s["id"],
@@ -389,6 +417,7 @@ def lookup(memory, query, project=None, client=None, limit=8):
                 "turn_state": s["state"],
                 "state_at": s["updated"],
                 "last_event": last,
+                "subject_event": subject_event,
             }
         )
 

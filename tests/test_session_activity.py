@@ -76,6 +76,24 @@ class ActivityTest(unittest.TestCase):
         self.assertEqual(activity.lookup(self.memory, "real-go")[0]["match"], "workdir")
 
     def test_titles_mentions_and_unrelated_turns(self):
+        self.user("Проверь расчёт")
+        self.write(
+            "response_item",
+            {
+                "type": "function_call",
+                "name": "exec_command",
+                "arguments": json.dumps({"workdir": "/tmp/citrus-go"}),
+            },
+        )
+        self.final("Расчёт проверен")
+        self.user("Теперь обсудим планшет")
+        self.final("Ответ про экран планшета")
+        self.memory.sync()
+        candidate = activity.lookup(self.memory, "citrus go")[0]
+        self.assertEqual(candidate["subject_event"]["text"], "Расчёт проверен")
+        self.assertEqual(candidate["last_event"]["text"], "Ответ про экран планшета")
+
+    def test_topic_mentions_and_titles(self):
         self.user("Проверка strawberry-kit")
         self.final("готово")
         self.memory.sync()

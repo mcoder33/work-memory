@@ -431,6 +431,24 @@ def compute_turn_key(entries, last_user_input):
     return None
 
 
+def owner_context(config, sid, entries, event):
+    owner = config.get("owner_preferences")
+    if not owner:
+        return ""
+    payload = {"hookEventName": event, "conversationId": sid}
+    last = next((e for e in reversed(entries) if e[1] == "user"), None)
+    if last and event != "SessionStart":
+        payload.update(lastUserInput=last[3], preference_timestamp=last[2], preference_id="step:" + str(last[0]))
+    try:
+        result = subprocess.run([str(Path.home() / ".local/bin/workmem-owner"), "--owner-config", owner,
+                                 "hook", "antigravity"], input=json.dumps(payload), capture_output=True,
+                                text=True, check=True, timeout=15)
+        steps = json.loads(result.stdout).get("injectSteps") or []
+        return steps[0]["systemMessage"]["systemMessage"] if steps else ""
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "WorkMem: личные предпочтения сейчас недоступны."
+
+
 def is_subagent(payload):
     if payload.get("agentId") or payload.get("agentType"):
         return True
@@ -510,6 +528,7 @@ def handle(payload, config_path, cli_path):
                 write_status(state_dir, event_name, sid, False, f"{type(exc).__name__}: {exc}")
                 return {}
             write_status(state_dir, event_name, sid, True)
+            text = owner_context(config, sid, entries, event_name) + "\n" + text
             return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
 
         if event_name == "PreInvocation":
@@ -531,11 +550,13 @@ def handle(payload, config_path, cli_path):
             write_status(state_dir, event_name, sid, True)
             hook_state["last_injected_key"] = turn_key
             atomic_write(hook_state_path, json.dumps(hook_state, ensure_ascii=False))
+            text = owner_context(config, sid, entries, event_name) + "\n" + text
             return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
 
         if event_name == "Stop":
             if payload.get("continuationActive"):
                 return {}
+            owner_context(config, sid, entries, event_name)
             exported = export_session(state_dir, sid, cwd, entries, hook_state)
             if exported:
                 atomic_write(hook_state_path, json.dumps(hook_state, ensure_ascii=False))

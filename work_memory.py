@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 CORE_MODULES = ("work_memory.py", "learning.py", "skill_reflection.py", "task_history.py",
                 "project_mail.py", "peer_inbox.py", "owner_preferences.py", "session_activity.py", "activity_pull.py")
 HOME = Path.home()

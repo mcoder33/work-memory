@@ -71,6 +71,35 @@ def active(db):
     return result
 
 
+def source_line(memory, sid, event):
+    path = memory.state.resolve() / "owner-sources" / (sid + ".jsonl")
+    previous = path.read_text(encoding="utf-8") if path.exists() else ""
+    for number, line in enumerate(previous.splitlines(), 1):
+        if json.loads(line)["source_id"] == event["source_id"]:
+            return str(path), number
+    atomic_write(path, previous + json.dumps(event, ensure_ascii=False) + "\n")
+    return str(path), previous.count("\n") + 1
+
+
+def migrate_sources(memory):
+    """Repair v0.6.1 provenance in place while the caller holds the WorkMem writer lock."""
+    rows = memory.db.execute("SELECT e.id,e.text,e.timestamp,e.source,e.session FROM events e "
+                             "JOIN sessions s ON s.id=e.session WHERE s.project='global' AND s.id GLOB 'owner-*' "
+                             "AND substr(e.source,1,1)!='/' ORDER BY e.seq").fetchall()
+    for row in rows:
+        match = re.fullmatch(r"(claude|codex|antigravity):([\w-]{1,128})/([\w:.-]{1,160})", row["source"])
+        if not match:
+            continue
+        client, session, source_id = match.groups()
+        if row["session"] != "owner-" + digest([client, session])[:24]:
+            continue
+        event = {"client":client, "session":session, "source_id":source_id,
+                 "quote":row["text"], "timestamp":row["timestamp"]}
+        path, number = source_line(memory, row["session"], event)
+        memory.db.execute("UPDATE events SET source=?,line=? WHERE id=?", (path, number, row["id"]))
+        memory.db.execute("UPDATE sessions SET source=? WHERE id=?", (path, row["session"]))
+
+
 def persist(memory, records):
     checked = [validate(event) for event in records]
     changed = set()
@@ -86,11 +115,11 @@ def persist(memory, records):
                 if (previous["timestamp"], previous["source_id"]) >= (event["timestamp"], event["source_id"]):
                     continue
             sid = "owner-" + digest([event["client"], event["session"]])[:24]
-            origin = f'{event["client"]}:{event["session"]}/{event["source_id"]}'
+            origin, number = source_line(memory, sid, event)
             memory.db.execute("INSERT INTO sessions(id,project,cwd,source,started,updated,state) VALUES(?,?,?,?,?,?,'completed') "
                               "ON CONFLICT(id) DO UPDATE SET updated=max(updated,excluded.updated)",
                               (sid, "global", "", origin, event["timestamp"], event["timestamp"]))
-            memory.add_event(sid, "user", event["quote"], event["timestamp"], origin, 1)
+            memory.add_event(sid, "user", event["quote"], event["timestamp"], origin, number)
             event_id = digest([sid, "user", event["timestamp"], event["quote"]])[:32]
             item = {"key": key, "kind": "preference", "status": "confirmed", "project": "global", "title": body[:120],
                     "body": body, "owner_source": event, "evidence": [{"event_id": event_id, "quote": event["quote"]}], "supersedes": []}

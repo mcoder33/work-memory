@@ -19,6 +19,17 @@ LABEL = "local.work-memory.collect"
 def register_integrations(args, source_dir, config, state):
     previous = config.read_text()
     settings = json.loads(previous)
+    if args.activity_host:
+        if settings.get("include_projects") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*",args.activity_host):
+            raise ValueError("remote activity requires a personal profile and a named SSH host")
+        prior = settings.get("activity_host")
+        if prior and prior != args.activity_host:
+            raise ValueError("migrate the existing activity host explicitly")
+        settings["activity_host"] = args.activity_host
+        inbox = state / "claude-activity" / args.activity_host
+        durable_directory(inbox)
+        if str(inbox) not in settings["sources"]:
+            settings["sources"].append(str(inbox))
     if args.peer_route:
         project, sid, host, remote_project, name = args.peer_route
         if not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", v) for v in args.peer_route):
@@ -61,6 +72,7 @@ def install():
     parser.add_argument("--hooks", action="store_true", help="Установить нативные hooks Codex (требуют доверия через /hooks)")
     parser.add_argument("--runtime-only", action="store_true", help="Установить CLI в независимый от checkout runtime, не меняя hooks")
     parser.add_argument("--antigravity", action="store_true", help="Подключить экспорт вопросов и ответов Antigravity")
+    parser.add_argument("--activity-host",help="SSH-хост с установленным экспортом видимых сессий Claude")
     parser.add_argument("--peer-route", nargs=5, metavar=("PROJECT", "SESSION", "SSH_HOST", "REMOTE_PROJECT", "NAME"),
                         help="Подключить зарегистрированную сессию к её проектным входящим")
     parser.add_argument("--disable-service", action="store_true", help="Отключить launchd после проверки hooks")
@@ -91,7 +103,7 @@ def install():
             return result
     if args.hooks or args.runtime_only:
         # Stable installed copy: switching the source checkout must not remove hooks.
-        modules = ("work_memory.py", "memory_hooks.py", "learning.py", "skill_reflection.py", "task_history.py", "project_mail.py", "peer_inbox.py", "owner_preferences.py")
+        modules = ("work_memory.py", "memory_hooks.py", "learning.py", "skill_reflection.py", "task_history.py", "project_mail.py", "peer_inbox.py", "owner_preferences.py","session_activity.py","activity_pull.py")
         runtime = state / "runtime" / digest([(repo / p).read_text() for p in modules])[:16]
         for name in modules:
             atomic_write(runtime / name, (repo / name).read_text())
@@ -110,7 +122,7 @@ def install():
         raise ValueError("Имя work-memory уже занято другим инструментом")
     atomic_write(cli, wrapper)
     cli.chmod(0o700)
-    if args.antigravity or args.peer_route:
+    if args.antigravity or args.peer_route or args.activity_host:
         register_integrations(args, source_dir, config, state)
 
     if args.agent_instructions:
@@ -172,6 +184,15 @@ def install():
             if args.hooks:
                 section = "\n\n" + heading + prelude + section[section.index("После существенного решения"):]
             atomic_write(path, original.rstrip() + section, expected=digest(original))
+    if args.agent_instructions:
+        marker = "## WorkMem: состояние сессий без номера задачи"
+        original = path.read_text()
+        if marker not in original:
+            rule = (f"\n\n{marker}\n\nЕсли спрашивают, чем занят другой агент, первым источником "
+                    f"используй `{cli} --read-only sessions 'название проекта'`. Для свежего сбора "
+                    "из подключённых источников используй sessions --refresh. Сверяй время последнего "
+                    "события и причину совпадения; завершённый ход не подтверждает завершение всей задачи.\n")
+            atomic_write(path, original.rstrip() + rule, expected=digest(original))
     if args.service:
         if sys.platform != "darwin":
             raise ValueError("Сервис launchd доступен только на macOS")

@@ -366,7 +366,7 @@ def build_context(cli, config_path, query, project, sid, quiet_writes):
     )
     raw_ctx = json.loads(result.stdout)
     data = {
-        "tasks": raw_ctx.get("tasks", []),
+        "tasks": raw_ctx.get("tasks", []), "activity": raw_ctx.get("activity", []),
         "project": raw_ctx.get("project", project),
         "working_memory": [
             {"path": x.get("path", ""), "text": str(x.get("text", ""))[:2200]}
@@ -399,7 +399,7 @@ def build_context(cli, config_path, query, project, sid, quiet_writes):
     }
 
     encoded = json.dumps(data, ensure_ascii=False)
-    for field in ("working_memory", "relevant", "open_items", "learning", "issues", "tasks"):
+    for field in ("working_memory", "relevant", "open_items", "learning", "issues", "tasks", "activity"):
         while len(encoded) > CONTEXT_CHAR_LIMIT and data[field]:
             data[field].pop()
             data["truncated"] = True

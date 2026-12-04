@@ -1,0 +1,412 @@
+"""Owner-scoped activity search. A recorded turn state is not a process heartbeat."""
+
+import datetime as dt
+import json
+from pathlib import Path
+import re
+import unicodedata
+
+
+TRANS = str.maketrans(
+    dict(
+        zip(
+            "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+            (
+                "a",
+                "b",
+                "v",
+                "g",
+                "d",
+                "e",
+                "e",
+                "zh",
+                "z",
+                "i",
+                "i",
+                "k",
+                "l",
+                "m",
+                "n",
+                "o",
+                "p",
+                "r",
+                "s",
+                "t",
+                "u",
+                "f",
+                "h",
+                "ts",
+                "ch",
+                "sh",
+                "sch",
+                "",
+                "y",
+                "",
+                "e",
+                "yu",
+                "ya",
+            ),
+        )
+    )
+)
+NOISE = set(
+    "нужно пойти в на по про для с там тут здесь сейчас уже еще что как чем кто где есть ли над этим этом проекте проект проектом репозитории репозиторий сессия сессии сессий агенты агент кодекс кодексе кодекса клод клода гугл google codex claude antigravity глянь покажи посмотри проверь работает работают работал делал делает делается занимается занят статус состояние работа работы делами".split()
+)
+JS_TOKEN = re.compile(
+    r"""//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\])*"|'
+                        (?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60|[\w$]+|[^\s]""",
+    re.S | re.X,
+)
+STATUS_INTENT = re.compile(
+    r"кодекс|codex|клод|claude|агент|сесси|antigravity|гугл", re.I
+)
+ACTION = re.compile(
+    r"работ|статус|состоян|дела|дел[аеи]|занят|глянь|посмотр|найди|найти|покажи|progress|status|working",
+    re.I,
+)
+
+
+def status_request(text):
+    return bool(STATUS_INTENT.search(text) and ACTION.search(text))
+
+
+def words(text):
+    return re.findall(
+        r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold(), re.UNICODE
+    )
+
+
+def phrase(text):
+    return " ".join(words(text.casefold().translate(TRANS)))
+
+
+def directory_subject(value):
+    if (
+        not isinstance(value, str)
+        or not value.startswith("/")
+        or len(value) > 2048
+        or "\n" in value
+    ):
+        return ""
+    return Path(value.split("/.worktree/", 1)[0]).name
+
+
+def literal_workdirs(body):
+    """Only literal properties of a tools.exec_command argument; no shell/JS evaluation."""
+    if "exec_command" not in body or "workdir" not in body:
+        return []
+    tokens = [
+        m[0] for m in JS_TOKEN.finditer(body) if not m[0].startswith(("//", "/*"))
+    ]
+    found = []
+    for i, token in enumerate(tokens):
+        if token != "tools" or tokens[i : i + 5] != [
+            "tools",
+            ".",
+            "exec_command",
+            "(",
+            "{",
+        ]:
+            continue
+        depth = 1
+        for j in range(i + 5, len(tokens)):
+            t = tokens[j]
+            if (
+                depth == 1
+                and tokens[j - 1] in ("{", ",")
+                and t in ("workdir", "'workdir'", '"workdir"')
+                and tokens[j + 1 : j + 2] == [":"]
+                and j + 2 < len(tokens)
+            ):
+                val = tokens[j + 2]
+                if (
+                    len(val) > 2
+                    and val[0] in "\"'\x60"
+                    and val[-1] == val[0]
+                    and "\\" not in val
+                    and "$" not in val
+                ):
+                    found.append(val[1:-1])
+            if t in ("{", "[", "("):
+                depth += 1
+            elif t in ("}", "]", ")"):
+                depth -= 1
+            if not depth:
+                break
+    return found
+
+
+def record(db, sid, row, stamp, line):
+    p = row.get("payload") or {}
+    typ = row.get("type")
+    dirs = []
+    if typ == "turn_context":
+        dirs = [p.get("cwd")]
+    elif (
+        typ == "response_item"
+        and p.get("type") == "function_call"
+        and p.get("name", "").split(".")[-1] == "exec_command"
+    ):
+        try:
+            args = json.loads(p.get("arguments", ""))
+        except (TypeError, ValueError):
+            return
+        if isinstance(args, dict):
+            dirs = [args.get("workdir")]
+    elif (
+        typ == "response_item"
+        and p.get("type") == "custom_tool_call"
+        and p.get("name", "").split(".")[-1] == "exec"
+    ):
+        body = p.get("input")
+        if isinstance(body, str):
+            dirs = literal_workdirs(body)
+    elif typ == "event_msg" and p.get("type") == "thread_name_updated":
+        title = p.get("thread_name")
+        if isinstance(title, str) and title.strip():
+            from work_memory import redact
+
+            db.execute(
+                "INSERT OR REPLACE INTO activity_titles VALUES(?,?)",
+                (sid, redact(title)[:240]),
+            )
+    for subject in set(filter(None, map(directory_subject, dirs))):
+        db.execute(
+            "INSERT INTO activity_dirs(session,subject,at,line) VALUES(?,?,?,?) "
+            "ON CONFLICT(session,subject) DO UPDATE SET at=excluded.at,line=excluded.line "
+            "WHERE julianday(excluded.at)>=julianday(activity_dirs.at)",
+            (sid, subject, stamp, line),
+        )
+
+
+def backfill(memory, days=None, titles=None):
+    """Index only scope-checked known sessions. Never evaluate command text."""
+    if days is not None and days < 1:
+        raise ValueError("--days must be positive")
+    cutoff = (
+        (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).timestamp()
+        if days is not None
+        else 0
+    )
+    roots = [Path(r).expanduser().resolve() for r in memory.config["sources"]]
+    allowed = memory.config.get("include_projects", [])
+    known = {
+        r["id"]: r
+        for r in memory.db.execute("SELECT id,source,project FROM sessions")
+        if not allowed or r["project"] in allowed
+    }
+    count = 0
+    from work_memory import MAX_LINE, redact
+
+    for sid, row in known.items():
+        path = Path(row["source"])
+        if (
+            not path.is_file()
+            or path.is_symlink()
+            or not any(path.resolve().is_relative_to(r) for r in roots)
+        ):
+            continue
+        if path.stat().st_mtime < cutoff:
+            continue
+        with path.open("rb") as f, memory.lock(), memory.db:
+            try:
+                meta = json.loads(f.readline(MAX_LINE + 1))
+            except ValueError:
+                continue
+            payload = meta.get("payload", {})
+            if (
+                meta.get("type") != "session_meta"
+                or payload.get("id") != sid
+                or payload.get("cwd") is None
+            ):
+                continue
+            memory.db.execute("DELETE FROM activity_dirs WHERE session=?", (sid,))
+            num = 1
+            while True:
+                raw = f.readline(MAX_LINE + 1)
+                if not raw:
+                    break
+                num += 1
+                if len(raw) > MAX_LINE:
+                    while raw and not raw.endswith(b"\n"):
+                        raw = f.readline(MAX_LINE + 1)
+                    continue
+                if not raw.endswith(b"\n") or not any(
+                    k in raw
+                    for k in (b"workdir", b"turn_context", b"thread_name_updated")
+                ):
+                    continue
+                try:
+                    event = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(event, dict):
+                    record(
+                        memory.db,
+                        sid,
+                        event,
+                        event.get("timestamp", payload.get("timestamp", "")),
+                        num,
+                    )
+        count += 1
+    if titles:
+        with Path(titles).open(encoding="utf-8") as stream, memory.lock(), memory.db:
+            for line in stream:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if (
+                    isinstance(r, dict)
+                    and r.get("id") in known
+                    and isinstance(r.get("thread_name"), str)
+                ):
+                    memory.db.execute(
+                        "INSERT OR REPLACE INTO activity_titles VALUES(?,?)",
+                        (r["id"], redact(r["thread_name"])[:240]),
+                    )
+    return {"files_checked": count}
+
+
+def lookup(memory, query, project=None, client=None, limit=8):
+    if client is None and status_request(query):
+        agents = [
+            name
+            for name, pattern in (
+                ("codex", r"\b(?:кодекс\w*|codex)\b"),
+                ("claude", r"\b(?:клод\w*|claude)\b"),
+                ("antigravity", r"\b(?:гугл\w*|google|antigravity)\b"),
+            )
+            if re.search(pattern, query, re.I)
+        ]
+        client = agents[0] if len(agents) == 1 else None
+    query_words = [w for w in words(query) if w not in NOISE]
+    if not query_words:
+        return []
+    needle = phrase(" ".join(query_words))
+    if not needle or len(needle) > 250:
+        return []
+
+    def matches(value):
+        return " " + needle + " " in " " + phrase(value.casefold()) + " "
+
+    allowed = memory.config.get("include_projects", [])
+    where = ["s.id NOT GLOB 'owner-*'"]
+    args = []
+    if allowed:
+        where.append("s.project IN (" + ",".join("?" for _ in allowed) + ")")
+        args.extend(allowed)
+    if project:
+        where.append("s.project=?")
+        args.append(project)
+    # Existing read-only snapshots can be queried before their first writable migration.
+    tables = {
+        r[0]
+        for r in memory.db.execute(
+            "SELECT name FROM sqlite_schema WHERE name IN ('activity_dirs','activity_titles')"
+        )
+    }
+    title_select = (
+        "(SELECT title FROM activity_titles WHERE session=s.id)"
+        if "activity_titles" in tables
+        else "NULL"
+    )
+    rows = memory.db.execute(
+        "SELECT s.*, "
+        + title_select
+        + " AS title FROM sessions s WHERE "
+        + " AND ".join(where),
+        args,
+    )
+    results = []
+    for s in rows:
+        name = Path(s["source"]).name
+        agent = (
+            "antigravity"
+            if name.startswith("ag-")
+            else "claude"
+            if name.startswith("claude-")
+            else "codex"
+            if name.startswith("rollout-")
+            else "unknown"
+        )
+        if client and agent != client:
+            continue
+        match = None
+        at = None
+        evidence = None
+        if "activity_dirs" in tables:
+            for d in memory.db.execute(
+                "SELECT subject,at,line FROM activity_dirs WHERE session=? ORDER BY julianday(at) DESC",
+                (s["id"],),
+            ):
+                if matches(d["subject"]):
+                    match = "workdir"
+                    at = d["at"]
+                    evidence = {"subject": d["subject"], "line": d["line"]}
+                    break
+        if not match and (
+            matches(s["project"]) or matches(directory_subject(s["cwd"]))
+        ):
+            match = "workspace"
+            at = s["updated"]
+        if not match and s["title"] and matches(s["title"]):
+            match = "title"
+            at = s["updated"]
+        if not match:
+            seed = needle.split()[0]
+            original = query_words[0]
+            for e in memory.db.execute(
+                "SELECT id,timestamp,text FROM events WHERE session=? AND role IN ('user','assistant') "
+                "AND (instr(lower(text),?) OR instr(text,?) OR instr(text,?) OR instr(text,?)) "
+                "ORDER BY julianday(timestamp) DESC,seq DESC",
+                (s["id"], seed, original, original.capitalize(), original.upper()),
+            ):
+                if matches(e["text"]):
+                    match = "mention"
+                    at = e["timestamp"]
+                    evidence = {"event_id": e["id"]}
+                    break
+        if not match:
+            continue
+        latest = memory.db.execute(
+            "SELECT id,timestamp,role,text FROM events WHERE session=? AND role IN ('user','assistant') "
+            "ORDER BY julianday(timestamp) DESC,seq DESC LIMIT 1",
+            (s["id"],),
+        ).fetchone()
+        last = dict(latest) if latest else None
+        if last:
+            last["text"] = last["text"][:450]
+        results.append(
+            {
+                "id": s["id"],
+                "agent": agent,
+                "project": s["project"],
+                "title": s["title"],
+                "match": match,
+                "matched_at": at,
+                "evidence": evidence,
+                "turn_state": s["state"],
+                "state_at": s["updated"],
+                "last_event": last,
+            }
+        )
+
+    # Direct observations outrank conversation mentions. Compare ISO times as instants.
+    def instant(s):
+        try:
+            return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
+    results.sort(
+        key=lambda r: (
+            r["match"] in ("workspace", "workdir"),
+            r["match"] == "title",
+            instant(r["matched_at"]),
+            instant(r["state_at"]),
+            r["id"],
+        ),
+        reverse=True,
+    )
+    return results[:limit]

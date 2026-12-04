@@ -13,7 +13,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from work_memory import atomic_write, digest
 
-MODULES = ("owner_preferences.py","work_memory.py","learning.py","skill_reflection.py","project_mail.py","peer_inbox.py","task_history.py")
+MODULES = ("owner_preferences.py","work_memory.py","learning.py","skill_reflection.py","project_mail.py","peer_inbox.py","task_history.py","session_activity.py","activity_pull.py")
 RULE = """
 ## Личные предпочтения владельца WorkMem
 

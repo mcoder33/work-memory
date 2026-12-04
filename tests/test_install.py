@@ -69,12 +69,26 @@ class InstallTest(unittest.TestCase):
         shutil.copyfile(Path(work_memory.__file__), repo / "work_memory.py")
         shutil.copyfile(Path(work_memory.__file__).with_name("learning.py"), repo / "learning.py")
         shutil.copyfile(Path(work_memory.__file__).with_name("skill_reflection.py"), repo / "skill_reflection.py")
+        for name in ("task_history.py", "project_mail.py", "peer_inbox.py"):
+            shutil.copyfile(Path(work_memory.__file__).with_name(name), repo / name)
         self.run_install(repo=repo)
         cli = self.home / ".local/bin/work-memory"
         result = subprocess.run([str(cli), "--config", str(self.config), "status"],
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["pending_writes"], 0)
+
+    def test_installs_antigravity_and_registers_route_without_replacing_sources(self):
+        self.run_install("--runtime-only", "--antigravity", "--peer-route", "pilot", "session-001",
+                         "test-host", "remote-pilot", "review")
+        cfg = json.loads(self.config.read_text())
+        self.assertEqual(cfg["remote_inboxes"]["pilot"]["session-001"]["project"], "remote-pilot")
+        self.assertIn(str(self.home / ".codex/sessions"), cfg["sources"])
+        self.assertIn(str(Path(cfg["state"]) / "antigravity-sessions"), cfg["sources"])
+        hooks = self.home / ".gemini/config/plugins/work-memory/hooks.json"
+        self.assertIn("PreInvocation", json.loads(hooks.read_text())["work-memory"])
+        self.run_install("--runtime-only", "--antigravity")
+        self.assertEqual(cfg, json.loads(self.config.read_text()))
 
     def test_unsupported_service_fails_before_changing_files(self):
         with patch.object(sys, "platform", "linux"):

@@ -36,7 +36,7 @@ def encoded(value):
     return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode()
 
 
-def install(project, root, cli):
+def install(project, root, cli, peers=(), task_instructions=False):
     home = Path.home()
     root = root.resolve(strict=True)
     cli = cli.resolve(strict=True)
@@ -79,6 +79,16 @@ def install(project, root, cli):
             "vault": str(vault), "sources": [str(source)], "projects": {str(root): project},
             "include_projects": [project], "event_chars": 6000}
         cfg["claude_workmem_cli"] = str(cli)
+        if peers:
+            registry = dict(cfg.get("mail_peers", {}).get(project, {}))
+            for value in peers:
+                name, separator, session = value.partition("=")
+                if not separator or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", name) or not re.fullmatch(r"[A-Za-z0-9_-]{8,100}", session):
+                    raise ValueError("expected --mail-peer NAME=SESSION_ID")
+                registry[name] = session
+            if len(set(registry.values())) != len(registry):
+                raise ValueError("two names cannot refer to the same session")
+            cfg["mail_peers"] = {project: registry}
         put(config, encoded(cfg))
         subprocess.run([cli, "--config", config, "sync"], check=True, stdout=subprocess.DEVNULL, timeout=30)
         put(wrapper, script, 0o700)
@@ -88,6 +98,19 @@ def install(project, root, cli):
             if (settings.read_bytes() if settings.exists() else None) != original:
                 raise ValueError("Claude settings changed during installation; rerun")
             put(settings, encoded(doc))
+        if task_instructions:
+            instructions = settings.parent / "CLAUDE.md"
+            old = instructions.read_text() if instructions.exists() else ""
+            heading = "## WorkMem: поиск сессий по ключу задачи"
+            if heading not in old:
+                rule = ("Если спрашивают о работе другого агента по ключу задачи, первым источником "
+                        "используй `work-memory --read-only task КЛЮЧ` на машине, где хранится память. "
+                        "В StealthBox для памяти на Mac используй штатный разрешённый Mac runner. "
+                        "Для новых событий передай --after с полученным cursor. Исходное подтверждение "
+                        "вопроса или ответа смотри по file/step в origin.\n")
+                if old:
+                    put(store / ("instructions-before-" + hashlib.sha256(old.encode()).hexdigest()[:16] + ".md"), old.encode())
+                put(instructions, (old.rstrip() + "\n\n" + heading + "\n\n" + rule).lstrip("\n").encode())
     print(config)
 
 
@@ -96,5 +119,7 @@ if __name__ == "__main__":
     p.add_argument("--project", required=True)
     p.add_argument("--project-root", required=True, type=Path)
     p.add_argument("--cli", type=Path, default=Path.home() / ".local/bin/work-memory")
+    p.add_argument("--mail-peer", action="append", default=[], help="enrol a local or remote owner session NAME=SESSION_ID")
+    p.add_argument("--task-instructions", action="store_true", help="Add task lookup to the user's Claude instructions")
     a = p.parse_args()
-    install(a.project, a.project_root, a.cli)
+    install(a.project, a.project_root, a.cli, a.mail_peer, a.task_instructions)

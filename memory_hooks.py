@@ -49,7 +49,7 @@ def context_text(memory, event):
     project = memory.project(event["cwd"])
     context = memory.context(event.get("prompt", "")[:2000], project, 4)
     # Budget each part; never emit arbitrary-size notes or raw credentials.
-    data = {"project": project,
+    data = {"project": project, "tasks": context.get("tasks", []),
             "working_memory": [{"path": x["path"], "text": x["text"][:2200]}
                                for x in context["working_memory"][:1]],
             "relevant": [{"path": x["path"], "excerpt": x["excerpt"][:500]}
@@ -63,7 +63,7 @@ def context_text(memory, event):
                            for x in context["open_items"][:3]],
             "issues": context["issues"][:2]}
     encoded = redact(json.dumps(data, ensure_ascii=False))
-    for field in ("relevant", "open_items", "learning", "issues", "working_memory"):
+    for field in ("working_memory", "relevant", "open_items", "learning", "issues", "tasks"):
         while len(encoded) > 6500 and data[field]:
             data[field].pop()
             data["truncated"] = True
@@ -109,6 +109,8 @@ def handle(memory, event):
         if memory.service_prompt(str(event.get("prompt", ""))):
             return {}
         text = context_text(memory, event)
+        from peer_inbox import hook_inbox
+        text += hook_inbox(memory.config, memory.project(event["cwd"]), sid)
         return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": text}}
     if not session:
         return {"systemMessage": "work-memory: журнал текущей сессии пока недоступен; сохранение отложено до следующего события."}

@@ -7,12 +7,13 @@ import shlex
 import subprocess
 
 
-def remote(route, operation, *values):
+def remote(route, session, operation, *values):
     # Only a named SSH host from the owner's local config and a fixed remote program.
     for field in ("host", "project", "name"):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", route[field]):
             raise ValueError(f"invalid mailbox {field}")
-    command = '"$HOME"/.local/bin/workmem-stealthbox ' + shlex.join([operation, route["project"], *values])
+    command = '"$HOME"/.local/bin/workmem-stealthbox ' + shlex.join(
+        ["--binding", route["name"], session, "--", operation, route["project"], *values])
     try:
         result = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
                                  route["host"], command], capture_output=True, text=True, timeout=18)
@@ -38,7 +39,7 @@ def hook_inbox(config, project, sid):
     if not route:
         return ""
     try:
-        return inbox_text(remote(route, "pull", route["name"]))
+        return inbox_text(remote(route, sid, "pull", route["name"]))
     except (OSError, subprocess.SubprocessError, KeyError, ValueError):
         return "\nWorkMem: проектные входящие сейчас недоступны. Статус требует повторного чтения."
 
@@ -67,9 +68,9 @@ def peer_command(config, args):
         raise ValueError("Project outside scope")
     name = route["name"]
     if args.operation == "send":
-        return remote(route, "send", name, args.recipient, args.id, args.text, args.artifact)
+        return remote(route, args.session, "send", name, args.recipient, args.id, args.text, args.artifact)
     if args.operation == "pull":
-        return remote(route, "pull", name)
+        return remote(route, args.session, "pull", name)
     if args.operation == "ack":
-        return remote(route, "ack", name, args.id)
-    return remote(route, "status", args.id)
+        return remote(route, args.session, "ack", name, args.id)
+    return remote(route, args.session, "status", args.id)

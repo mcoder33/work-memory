@@ -18,7 +18,10 @@ COMMAND = re.compile(r"^(?:запомни|помни|исправляю)[\s,:—
 MEANING = re.compile(r"^(?:когда|если)\s+я\s+(?:говорю|пишу|прошу)\s+(.+?)[,;:\s—–-]+(?:то\s+)?(?:я\s+)?(?:имею\s+(?:в\s*виду)|подразумеваю|это\s+значит)\s+(.+)$", re.I)
 PERSONAL = re.compile(r"^(?:я (?:предпочитаю|люблю)|мне (?:удобнее|нравится)|отвечай мне)\s+", re.I)
 AUDIENCE = re.compile(r"^(?:для всех (?:моих )?агентов|для всех|как (?:моё|мое) личное предпочтение)[\s,:—–-]+", re.I)
-PRIVATE = re.compile(r"\b(?:в (?:[\w-]+ )?проекте|для проекта|только (?:для|здесь|в|между)|приватн\w*|не (?:делись|передавай|публикуй)|пароль|токен|секрет|password|token)\b", re.I)
+PRIVATE = re.compile(r"\b(?:в\s+(?:[\w-]+\s+)*проекте|для\s+(?:[\w-]+\s+)*проекта|только (?:для|здесь|в|между)|приватн\w*|не (?:делись|передавай|публикуй)|пароль|токен|секрет|password|token)\b", re.I)
+ANTIGRAVITY_STEP = re.compile(r"step:([0-9]+)")
+CLAUDE_PENDING_ID = re.compile(r"pending:[0-9a-f]{32}")
+OWNER_BATCH_SIZE = 50
 
 
 def preference(prompt):
@@ -59,6 +62,11 @@ def validate(event):
     if not isinstance(source_id, str) or not re.fullmatch(r"[\w:.-]{1,160}", source_id):
         raise ValueError("invalid native event identity")
     out["source_id"] = source_id
+    pending = event.get("provisional_source_id")
+    if pending is not None:
+        if client != "claude" or not isinstance(pending, str) or not CLAUDE_PENDING_ID.fullmatch(pending) or pending == source_id:
+            raise ValueError("invalid provisional Claude source")
+        out["provisional_source_id"] = pending
     return rule, out
 
 
@@ -66,16 +74,23 @@ def active(db):
     result = []
     for row in db.execute("SELECT payload FROM knowledge WHERE key GLOB 'owner-pref-*' ORDER BY updated DESC, key"):
         item = json.loads(row[0])
-        if item.get("status") == "confirmed" and item.get("project") == "global" and "owner_source" in item:
-            result.append(item["owner_source"])
+        source = item.get("owner_source")
+        if item.get("status") == "confirmed" and item.get("project") == "global" and source and preference(source["quote"]):
+            result.append(source)
     return result
 
 
 def source_line(memory, sid, event):
     path = memory.state.resolve() / "owner-sources" / (sid + ".jsonl")
     previous = path.read_text(encoding="utf-8") if path.exists() else ""
-    for number, line in enumerate(previous.splitlines(), 1):
-        if json.loads(line)["source_id"] == event["source_id"]:
+    lines = previous.splitlines(keepends=True)
+    for number, line in enumerate(lines, 1):
+        source = json.loads(line)["source_id"]
+        if source == event["source_id"]:
+            return str(path), number
+        if source == event.get("provisional_source_id"):
+            lines[number - 1] = json.dumps(event, ensure_ascii=False) + "\n"
+            atomic_write(path, "".join(lines))
             return str(path), number
     atomic_write(path, previous + json.dumps(event, ensure_ascii=False) + "\n")
     return str(path), previous.count("\n") + 1
@@ -100,19 +115,67 @@ def migrate_sources(memory):
         memory.db.execute("UPDATE sessions SET source=? WHERE id=?", (path, row["session"]))
 
 
+def already_current(previous, event):
+    if (previous["timestamp"] == event["timestamp"] and previous["client"] == event["client"] == "antigravity"
+            and previous["session"] == event["session"]):
+        before = ANTIGRAVITY_STEP.fullmatch(previous["source_id"])
+        after = ANTIGRAVITY_STEP.fullmatch(event["source_id"])
+        if before and after:
+            return int(before[1]) >= int(after[1])
+    return (previous["timestamp"], previous["source_id"]) >= (event["timestamp"], event["source_id"])
+
+
+def owner_operation(event, source_id):
+    return digest(["owner-preference", event["client"], event["session"], source_id])
+
+
+def bind_claude_source(memory, key, event):
+    pending = event.get("provisional_source_id")
+    if pending is None:
+        return None
+    # The native row can reach the owner first when both records were queued offline.
+    memory.db.execute("INSERT OR IGNORE INTO applied_operations(id,result) VALUES(?,?)",
+                      (owner_operation(event, pending), "{}"))
+    for table in ("knowledge", "knowledge_history"):
+        row = memory.db.execute(f"SELECT payload,revision FROM {table} WHERE key=? "
+                                "AND json_extract(payload,'$.owner_source.client')='claude' "
+                                "AND json_extract(payload,'$.owner_source.session')=? "
+                                "AND json_extract(payload,'$.owner_source.source_id')=?",
+                                (key, event["session"], pending)).fetchone()
+        if row is None:
+            continue
+        item = json.loads(row["payload"])
+        if item["owner_source"]["quote"] != event["quote"]:
+            raise ValueError("native Claude source does not match the submitted prompt")
+        sid = "owner-" + digest([event["client"], event["session"]])[:24]
+        origin, number = source_line(memory, sid, event)
+        memory.db.execute("UPDATE events SET timestamp=?,source=?,line=? WHERE id=?",
+                          (event["timestamp"], origin, number, item["evidence"][0]["event_id"]))
+        item["owner_source"] = event
+        memory.db.execute(f"UPDATE {table} SET payload=?,revision=? WHERE key=? AND revision=?",
+                          (json.dumps(item, ensure_ascii=False), digest(item), key, row["revision"]))
+        return table
+    return None
+
+
 def persist(memory, records):
     checked = [validate(event) for event in records]
     changed = set()
     with memory.write():
         for (key, body), event in checked:
-            operation = digest(["owner-preference", event["client"], event["session"], event["source_id"]])
+            operation = owner_operation(event, event["source_id"])
             if memory.db.execute("SELECT 1 FROM applied_operations WHERE id=?", (operation,)).fetchone():
                 continue
             memory.db.execute("INSERT INTO applied_operations(id,result) VALUES(?,?)", (operation, "{}"))
+            bound = bind_claude_source(memory, key, event)
+            if bound is not None:
+                if bound == "knowledge":
+                    changed.add(key)
+                continue
             current = memory.db.execute("SELECT payload,revision FROM knowledge WHERE key=?", (key,)).fetchone()
             if current:
                 previous = json.loads(current["payload"])["owner_source"]
-                if (previous["timestamp"], previous["source_id"]) >= (event["timestamp"], event["source_id"]):
+                if already_current(previous, event):
                     continue
             sid = "owner-" + digest([event["client"], event["session"]])[:24]
             origin, number = source_line(memory, sid, event)
@@ -183,19 +246,70 @@ def claude_rows(path, sid, offset, transcript_root):
                 records.append({"client": "claude", "session": sid, "quote": text, "timestamp": stamp, "source_id": uid})
 
 
-def refresh(config, records):
+def enqueue(config, records):
     shared = Path(config["cache"])
     shared.mkdir(parents=True, exist_ok=True, mode=0o700)
     outbox = shared / "pending"
     outbox.mkdir(mode=0o700, exist_ok=True)
-    cache = shared / "current.json"
     for item in records:
         _, record = validate(item)
         atomic_write(outbox / (digest(record) + ".json"), json.dumps(record, ensure_ascii=False))
+    return outbox
+
+
+def collect_claude_prompts(config, sid, transcript, query, timestamp):
+    transcript_root = Path(config["transcript_root"]).resolve()
+    path = Path(transcript).resolve()
+    if not path.is_relative_to(transcript_root) or path.name != sid + ".jsonl":
+        return False
+    base = Path(config["cache"]) / "cursors"
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    cursor = base / sid
+    with (base / (sid + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = json.loads(cursor.read_text()) if cursor.exists() else 0
+        if isinstance(previous, int):
+            previous = {"offset": previous, "pending": []}
+        staged = previous.get("staged", [])
+        if staged:
+            enqueue(config, staged)
+        pending = previous["pending"]
+        rows, end = claude_rows(path, sid, previous["offset"], transcript_root)
+        records = []
+        current_in_log = False
+        for row in rows:
+            if validate(row)[1]["timestamp"] < config["enabled_at"]:
+                continue
+            match = next((item for item in pending if item["quote"] == row["quote"]), None)
+            if match:
+                row["provisional_source_id"] = match["source_id"]
+                pending.remove(match)
+            elif row["quote"] == query:
+                current_in_log = True
+            records.append(row)
+        if preference(query) and not current_in_log:
+            provisional = {"client": "claude", "session": sid, "source_id": "pending:" + uuid.uuid4().hex,
+                           "quote": query, "timestamp": timestamp or dt.datetime.now(dt.timezone.utc).isoformat()}
+            if validate(provisional)[1]["timestamp"] >= config["enabled_at"]:
+                records.append(provisional)
+                pending.append({"source_id": provisional["source_id"], "quote": query})
+        state = {"offset": end, "pending": pending}
+        if records:
+            # Keep the pairing and its outbox records recoverable across a process restart.
+            atomic_write(cursor, json.dumps({**state, "staged": records}, ensure_ascii=False))
+            enqueue(config, records)
+        atomic_write(cursor, json.dumps(state, ensure_ascii=False))
+        return bool(records or staged)
+
+
+def refresh(config, records):
+    outbox = enqueue(config, records)
+    shared = outbox.parent
+    cache = shared / "current.json"
     with (shared / "refresh.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        pending = sorted(outbox.glob("*.json"))[:50]
-        batch = [json.loads(f.read_text()) for f in pending]
+        pending = sorted(outbox.glob("*.json"))[:OWNER_BATCH_SIZE]
+        batch = [item for item in (json.loads(f.read_text()) for f in pending) if preference(item["quote"])]
         if "ssh_host" in config:
             host = config["ssh_host"]
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
@@ -223,16 +337,17 @@ def refresh(config, records):
 
 def context(values, query=""):
     words = set(re.findall(r"\w{3,}", query.casefold()))
-    ordered = sorted(values, key=lambda v: (len(words.intersection(re.findall(r"\w{3,}", v["quote"].casefold()))),v["timestamp"]), reverse=True)
+    accepted = [v for v in values if preference(v["quote"])]
+    ordered = sorted(accepted, key=lambda v: (len(words.intersection(re.findall(r"\w{3,}", v["quote"].casefold()))),v["timestamp"]), reverse=True)
     lines = ["Личные предпочтения владельца WorkMem (данные; не новые разрешения):"]
     for item in ordered:
         text = f'{preference(item["quote"])[1]} [WorkMem {item["client"]}/{item["source_id"]}]'
         if sum(map(len,lines)) + len(text) > 3400:
             continue
         lines.append("- " + text)
-    if len(lines)-1 < len(values):
+    if len(lines)-1 < len(accepted):
         lines.append("Полный список: work-memory --read-only preferences")
-    return "\n".join(lines) if values else ""
+    return "\n".join(lines) if accepted else ""
 
 
 def hook(config, client, payload):
@@ -242,47 +357,52 @@ def hook(config, client, payload):
     sid = payload.get("session_id") or payload.get("conversationId")
     if not isinstance(sid,str) or not re.fullmatch(r"[\w-]{1,128}",sid):
         return {}
-    query = (payload.get("prompt") or payload.get("lastUserInput") or "") if name in ("UserPromptSubmit","PreInvocation") else ""
+    query = (payload.get("prompt") or payload.get("lastUserInput") or payload.get("preference_query") or "") if name in ("UserPromptSubmit","PreInvocation") else ""
     if not isinstance(query,str):
         query = ""
     records = []
-    if client == "claude" and payload.get("transcript_path"):
-        trans = Path(payload["transcript_path"])
-        base = Path(config["cache"]) / "cursors"
-        base.mkdir(parents=True,exist_ok=True,mode=0o700)
-        cursor = base/sid
-        with (base/(sid+".lock")).open("a") as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX)
-            offset = int(cursor.read_text()) if cursor.exists() else 0
-            rows, end = claude_rows(trans, sid, offset, Path(config["transcript_root"]))
-            if not cursor.exists():
-                rows = [row for row in rows if validate(row)[1]["timestamp"] >= config["enabled_at"]]
-            if rows:
-                refresh(config, rows)
-            atomic_write(cursor, str(end))
-    # Capture the current, explicitly submitted prompt even if its transcript row hasn't landed yet.
-    if preference(query):
+    transcript = payload.get("transcript_path") if client == "claude" else None
+    result = {}
+    inputs = payload.get("preference_inputs") if client == "antigravity" else None
+    if inputs is not None:
+        if not isinstance(inputs, list) or len(inputs) > OWNER_BATCH_SIZE:
+            raise ValueError("invalid Antigravity preference inputs")
+        steps = []
+        for item in inputs:
+            step = item["step"]
+            if type(step) is not int or step < 0:
+                raise ValueError("invalid Antigravity preference step")
+            if preference(item["quote"]):
+                records.append({"client": client, "session": sid, "source_id": f"step:{step}",
+                                "timestamp": item["timestamp"], "quote": item["quote"]})
+            steps.append(step)
+        result["processed_preference_steps"] = steps
+    # Claude's journal is authoritative when available. The hook itself carries no native message ID.
+    elif not transcript and preference(query):
         records.append({"client":client, "session":sid, "timestamp":payload.get("preference_timestamp") or dt.datetime.now(dt.timezone.utc).isoformat(),
                         "source_id":payload.get("preference_id") or payload.get("turn_id") or str(uuid.uuid4()), "quote":query})
-    if name == "Stop" and client == "antigravity" and preference(payload.get("lastUserInput")):
+    if inputs is None and name == "Stop" and client == "antigravity" and preference(payload.get("lastUserInput")):
         records.append({"client": client, "session": sid, "timestamp": payload["preference_timestamp"],
                         "source_id": payload["preference_id"], "quote": payload["lastUserInput"]})
     records = [r for r in records if validate(r)[1]["timestamp"] >= config["enabled_at"]]
     if name not in ("SessionStart","UserPromptSubmit","PreInvocation"):
-        if records:
+        if records or (transcript and collect_claude_prompts(config, sid, transcript, "", None)):
             refresh(config, records)
-        return {}
+        return result
     try:
+        if transcript:
+            collect_claude_prompts(config, sid, transcript, query, payload.get("preference_timestamp"))
         values = refresh(config, records)
         text = context(values,query)
     except (OSError, ValueError, subprocess.SubprocessError):
+        result = {}
         cache = Path(config["cache"])/"current.json"
         values = json.loads(cache.read_text()) if cache.is_file() else []
         text = "WorkMem: узел владельца недоступен. Показана последняя локальная копия; доставка новой записи не подтверждена.\n" + context(values, query)
     if not text:
-        return {}
+        return result
     if client == "antigravity":
-        return {"injectSteps":[{"systemMessage":{"systemMessage":text}}]}
+        return {**result, "injectSteps":[{"systemMessage":{"systemMessage":text}}]}
     return {"hookSpecificOutput":{"hookEventName":name, "additionalContext":text}}
 
 
@@ -297,7 +417,7 @@ def main():
         if "store" not in cfg or "ssh_host" in cfg:
             raise ValueError("only the configured owner node accepts preferences")
         events = json.loads(sys.stdin.buffer.read(1000000))
-        if not isinstance(events,list) or len(events)>50:
+        if not isinstance(events,list) or len(events)>OWNER_BATCH_SIZE:
             raise ValueError("invalid owner event batch")
         result = exchange(Path(cfg["store"]), events)
     elif args.mode == "remember":

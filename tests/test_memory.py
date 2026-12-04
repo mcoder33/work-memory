@@ -57,6 +57,43 @@ class MemoryTest(unittest.TestCase):
         self.user("Продолжи поиск")
         self.assertEqual(self.memory.sync()["added_events"], 1)
 
+    def test_project_allowlist_reserves_configured_names_for_registered_roots(self):
+        self.config["include_projects"] = ["pilot", "unmapped"]
+        self.user("Registered root")
+        for sid, cwd in (("unlisted-pilot", "/outside/pilot"), ("unlisted-other", "/outside/unmapped")):
+            self.log = self.source / f"rollout-2026-10-15-{sid}.jsonl"
+            self.write("session_meta", {"id": sid, "cwd": cwd, "source": "vscode", "timestamp": "2026-10-15T00:00:00Z"})
+            self.user(sid)
+        self.assertEqual(self.memory.sync()["added_events"], 2)
+        self.assertEqual(self.memory.show("session-0001")["project"], "pilot")
+        self.assertEqual(self.memory.show("unlisted-other")["project"], "unmapped")
+        with self.assertRaisesRegex(ValueError, "Запись не найдена"):
+            self.memory.show("unlisted-pilot")
+
+    def test_project_allowlist_retains_history_from_previously_unmapped_root(self):
+        from session_activity import lookup
+
+        self.config["projects"] = {}
+        self.log.write_text("")
+        self.write("session_meta", {"id": "session-0001", "cwd": "/outside/pilot", "source": "vscode", "timestamp": "2026-10-15T00:00:00Z"})
+        self.user("TASK-123 previously imported")
+        self.memory.sync()
+        event = dict(self.memory.session_events("session-0001")[0])
+        self.assertEqual(self.memory.show("session-0001")["project"], "pilot")
+        self.memory.close()
+        self.config["projects"] = {"/registered/pilot": "pilot"}
+        self.config["include_projects"] = ["pilot"]
+        self.memory = Memory(self.config)
+        self.user("Appended outside the registered root")
+        self.log = self.source / "rollout-2026-10-15-registered.jsonl"
+        self.write("session_meta", {"id": "session-0002", "cwd": "/registered/pilot", "source": "vscode", "timestamp": "2026-10-15T00:00:00Z"})
+        self.user("TASK-123 registered")
+        self.assertEqual(self.memory.sync()["added_events"], 1)
+        self.assertNotEqual(self.memory.show("session-0001")["project"], "pilot")
+        self.assertEqual(self.memory.show(event["id"]), {"type": "event", **event})
+        self.assertEqual([s["id"] for s in self.memory.task("TASK-123", project="pilot")["sessions"]], ["session-0002"])
+        self.assertEqual([s["id"] for s in lookup(self.memory, "pilot", project="pilot")], ["session-0002"])
+
     def test_partial_line_is_retried(self):
         self.user("Начало")
         self.write("event_msg", {"type": "task_complete", "last_agent_message": "Конец"}, newline=False)

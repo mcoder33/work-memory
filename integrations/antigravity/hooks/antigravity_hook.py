@@ -21,6 +21,7 @@ EVENTS = ("SessionStart", "PreInvocation", "Stop")
 DEFAULT_CONFIG = Path.home() / ".config/work-memory/config.json"
 DEFAULT_CLI = Path.home() / ".local/bin/work-memory"
 TEXT_LIMIT = 6000
+OWNER_INPUT_LIMIT = 50
 CONTEXT_CHAR_LIMIT = 6500
 FULL_TRANSCRIPT_LIMIT = 200 * 1024
 QUALITY_KEYS = (
@@ -432,19 +433,31 @@ def compute_turn_key(entries, last_user_input):
     return None
 
 
-def owner_context(config, sid, entries, event):
+def owner_context(config, sid, entries, event, hook_state, include_context):
     owner = config.get("owner_preferences")
     if not owner:
         return ""
-    payload = {"hookEventName": event, "conversationId": sid}
-    last = next((e for e in reversed(entries) if e[1] == "user"), None)
-    if last and event != "SessionStart":
-        payload.update(lastUserInput=last[3], preference_timestamp=last[2], preference_id="step:" + str(last[0]))
+    processed = set(hook_state.get("owner_steps", []))
+    prompts = [(step, stamp, text) for step, role, stamp, text in entries if role == "user"]
+    # A native row can arrive after later steps were exported. Track steps individually.
+    inputs = [{"step": step, "timestamp": stamp, "quote": text} for step, stamp, text in prompts
+              if step not in processed and len(text) <= 1200
+              and text.casefold().startswith(("запомни", "помни", "исправляю"))][:OWNER_INPUT_LIMIT]
+    if not inputs and not include_context:
+        return ""
+    payload = {"hookEventName": event if include_context else "Stop", "conversationId": sid,
+               "preference_inputs": inputs}
+    if include_context and prompts and event != "SessionStart":
+        payload["preference_query"] = prompts[-1][2]
     try:
         result = subprocess.run([str(Path.home() / ".local/bin/workmem-owner"), "--owner-config", owner,
-                                 "hook", "antigravity"], input=json.dumps(payload), capture_output=True,
+                                 "hook", "antigravity"], input=json.dumps(payload, ensure_ascii=False), capture_output=True,
                                 text=True, check=True, timeout=15)
-        steps = json.loads(result.stdout).get("injectSteps") or []
+        reply = json.loads(result.stdout)
+        acknowledged = {item["step"] for item in inputs}.intersection(reply.get("processed_preference_steps", []))
+        if acknowledged:
+            hook_state["owner_steps"] = sorted(processed | acknowledged)
+        steps = reply.get("injectSteps") or []
         return steps[0]["systemMessage"]["systemMessage"] if steps else ""
     except (OSError, ValueError, subprocess.SubprocessError):
         return "WorkMem: личные предпочтения сейчас недоступны."
@@ -515,10 +528,18 @@ def handle(payload, config_path, cli_path):
     with session_lock(lock_path):
         hook_state = load_json_file(hook_state_path, {})
         entries = parse_transcript(transcript_path)
+        if event_name == "Stop" and payload.get("continuationActive"):
+            return {}
+        turn_key = compute_turn_key(entries, last_user_input) if event_name != "Stop" else None
+        skip_context = event_name == "Stop" or (event_name == "PreInvocation" and (
+            not turn_key or hook_state.get("last_injected_key") == turn_key))
+        owner_steps = hook_state.get("owner_steps")
+        owner_text = owner_context(config, sid, entries, event_name, hook_state, not skip_context)
+        if hook_state.get("owner_steps") != owner_steps:
+            atomic_write(hook_state_path, json.dumps(hook_state, ensure_ascii=False))
 
         if event_name == "SessionStart":
             export_session(state_dir, sid, cwd, entries, hook_state)
-            turn_key = compute_turn_key(entries, last_user_input)
             if turn_key:
                 hook_state["last_injected_key"] = turn_key
             atomic_write(hook_state_path, json.dumps(hook_state, ensure_ascii=False))
@@ -529,12 +550,11 @@ def handle(payload, config_path, cli_path):
                 write_status(state_dir, event_name, sid, False, f"{type(exc).__name__}: {exc}")
                 return {}
             write_status(state_dir, event_name, sid, True)
-            text = owner_context(config, sid, entries, event_name) + "\n" + text
+            text = owner_text + "\n" + text
             return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
 
         if event_name == "PreInvocation":
-            turn_key = compute_turn_key(entries, last_user_input)
-            if not turn_key or hook_state.get("last_injected_key") == turn_key:
+            if skip_context:
                 return {}
             export_session(state_dir, sid, cwd, entries, hook_state)
             atomic_write(hook_state_path, json.dumps(hook_state, ensure_ascii=False))
@@ -551,13 +571,10 @@ def handle(payload, config_path, cli_path):
             write_status(state_dir, event_name, sid, True)
             hook_state["last_injected_key"] = turn_key
             atomic_write(hook_state_path, json.dumps(hook_state, ensure_ascii=False))
-            text = owner_context(config, sid, entries, event_name) + "\n" + text
+            text = owner_text + "\n" + text
             return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
 
         if event_name == "Stop":
-            if payload.get("continuationActive"):
-                return {}
-            owner_context(config, sid, entries, event_name)
             exported = export_session(state_dir, sid, cwd, entries, hook_state)
             if exported:
                 atomic_write(hook_state_path, json.dumps(hook_state, ensure_ascii=False))

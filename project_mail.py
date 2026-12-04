@@ -9,6 +9,7 @@ def add_mail_commands(sub):
     for operation in ("send", "pull", "ack", "status"):
         parser = sub.add_parser("mail-" + operation)
         parser.add_argument("--project", required=True)
+        parser.add_argument("--binding", nargs=2, metavar=("NAME", "SESSION"))
         if operation == "send":
             parser.add_argument("--from", dest="sender", required=True)
             parser.add_argument("--to", dest="recipient", required=True)
@@ -22,6 +23,11 @@ def add_mail_commands(sub):
 
 def dispatch(memory, args):
     mail = ProjectMail(memory, args.project)
+    if args.binding:
+        name, session = args.binding
+        actor = getattr(args, "sender", getattr(args, "peer", name))
+        if name != actor or mail.session(name) != session:
+            raise ValueError("Mailbox registration changed for this session")
     if args.command == "mail-send":
         return mail.send(args.sender, args.recipient, args.message_id, args.text, args.artifact)
     if args.command == "mail-pull":

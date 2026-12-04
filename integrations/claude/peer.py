@@ -13,6 +13,7 @@ def main():
     parser.add_argument("mode", choices=("context", "hook", "task", "send", "pull", "ack", "status"))
     parser.add_argument("project")
     parser.add_argument("values", nargs="*")
+    parser.add_argument("--binding", nargs=2, metavar=("NAME", "SESSION"))
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", args.project):
         parser.error("invalid project name")
@@ -31,6 +32,8 @@ def main():
         if len(args.values) != len(flags):
             parser.error("expected values for: " + " ".join(flags))
         command = ["mail-" + args.mode, "--project", args.project]
+        if args.binding:
+            command.extend(["--binding", *args.binding])
         command.extend(f"{flag}={value}" for flag, value in zip(flags, args.values))
         os.execv(cli, [cli, "--config", str(config), *command])
     if args.mode == "task":

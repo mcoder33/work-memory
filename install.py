@@ -37,8 +37,11 @@ def register_integrations(args, source_dir, config, state):
         scope = settings.get("include_projects", [])
         if scope and project not in scope:
             raise ValueError("Project outside configured scope")
-        settings.setdefault("remote_inboxes", {}).setdefault(project, {})[sid] = {
-            "host": host, "project": remote_project, "name": name}
+        route = {"host": host, "project": remote_project, "name": name}
+        routes = settings.setdefault("remote_inboxes", {}).setdefault(project, {})
+        for session in [session for session, value in routes.items() if value == route]:
+            del routes[session]
+        routes[sid] = route
     if args.antigravity:
         target = Path.home() / ".gemini/config/plugins/work-memory"
         bundle = source_dir / "integrations/antigravity"

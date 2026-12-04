@@ -3,11 +3,13 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 
@@ -106,6 +108,39 @@ class ClaudeToWorkMem(unittest.TestCase):
                                   env=env, text=True, capture_output=True, timeout=30)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertEqual(first, settings.read_bytes())
+
+    def test_old_session_route_cannot_collect_or_confirm_new_sessions_mail(self):
+        from peer_inbox import hook_inbox, peer_command
+        from argparse import Namespace
+
+        old, new = str(uuid4()), str(uuid4())
+        env = dict(os.environ, HOME=str(self.root), CLAUDE_CONFIG_DIR=str(self.root / ".claude"))
+        subprocess.run([sys.executable, str(BRIDGE.with_name("install.py")), "--project", PROJECT,
+                        "--project-root", str(self.project), "--cli", str(self.cli),
+                        "--mail-peer", f"reader={new}", "--mail-peer", f"writer={self.sid}"],
+                       env=env, check=True, capture_output=True)
+        wrapper = str(self.root / ".local/bin/workmem-stealthbox")
+        run = subprocess.run
+        run([wrapper, "send", PROJECT, "writer", "reader", "parcel", "new session only"],
+            env=env, capture_output=True, check=True)
+        route = {"host": "test-vm", "project": PROJECT, "name": "reader"}
+        config = {"remote_inboxes": {PROJECT: {old: route, new: route}}}
+
+        def transport(argv, **kwargs):
+            return run([wrapper, *shlex.split(argv[-1])[1:]], env=env, **kwargs)
+
+        def ack(sid):
+            return peer_command(config, Namespace(project=PROJECT, session=sid, operation="ack", id="parcel"))
+
+        with patch("peer_inbox.subprocess.run", side_effect=transport):
+            self.assertNotIn("new session only", hook_inbox(config, PROJECT, old))
+            self.assertIn("new session only", hook_inbox(config, PROJECT, new))
+            with self.assertRaises(ValueError):
+                ack(old)
+            self.assertEqual(ack(new)["status"], "acknowledged")
+            send_args = Namespace(project=PROJECT, session=new, operation="send", recipient="writer",
+                                  id="cli-example", text="--help", artifact="")
+            self.assertEqual(peer_command(config, send_args)["text"], "--help")
 
     def test_write_correction_retry_and_real_repeated_message(self):
         startup, stderr = self.hook("SessionStart")

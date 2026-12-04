@@ -90,3 +90,13 @@ class ClaudeExportTest(unittest.TestCase):
             )
             self.assertEqual(ca.capture(cfg, project, sid, trans), 1)
             self.assertIn("original-uuid", out.read_text())
+            # Claude may write its final visible message after the Stop callback already returned.
+            append(
+                "assistant",
+                "late-final",
+                [{"type": "text", "text": "Финал после Stop"}],
+            )
+            self.assertNotIn("late-final", out.read_text())
+            self.assertEqual(ca.flush(cfg), 1)
+            self.assertIn("late-final", out.read_text())
+            self.assertEqual(ca.flush(cfg), 0)

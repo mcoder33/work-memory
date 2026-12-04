@@ -14,9 +14,7 @@ def refresh(config, force=False):
         return None
     if config.get("include_projects"):
         return {"status": "disabled", "reason": "restricted project profile"}
-    if not re.fullmatch(
-        r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", host
-    ):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", host):
         raise ValueError(
             "activity import requires an owner profile and a named SSH host"
         )
@@ -51,7 +49,29 @@ def refresh(config, force=False):
             str(destination) + "/",
         ]
         try:
-            subprocess.run(args, capture_output=True, timeout=12, check=True)
+            deadline = time.monotonic() + 18
+            subprocess.run(
+                [
+                    "ssh",
+                    "-T",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=6",
+                    host,
+                    '"$HOME"/.local/bin/workmem-activity-flush',
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=9,
+                check=True,
+            )
+            subprocess.run(
+                args,
+                capture_output=True,
+                timeout=max(1, deadline - time.monotonic()),
+                check=True,
+            )
             report = {"status": "updated", "last_success": now()}
         except (OSError, subprocess.SubprocessError) as exc:
             report = {

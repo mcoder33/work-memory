@@ -179,7 +179,7 @@ def capture(cfg, root, sid, transcript):
         number = 0
         if previous.get("identity") == identity and previous["offset"] <= stat.st_size:
             offset, number = previous["offset"], previous["line"]
-        if offset == stat.st_size:
+        if offset == stat.st_size and previous.get("transcript") == str(path):
             return 0
         stream.seek(offset)
         entries = []
@@ -239,9 +239,32 @@ def capture(cfg, root, sid, transcript):
                 atomic(out, existing + "".join(new))
         atomic(
             cursor,
-            encoded({"identity": identity, "offset": stream.tell(), "line": number}),
+            encoded(
+                {
+                    "identity": identity,
+                    "offset": stream.tell(),
+                    "line": number,
+                    "cwd": str(root.resolve()),
+                    "transcript": str(path),
+                }
+            ),
         )
         return appended
+
+
+def flush(cfg):
+    """Catch up registered sessions once the native logger has flushed late rows."""
+    added = 0
+    for marker in (Path(cfg["state"]) / "cursors").glob("*.json"):
+        checkpoint = json.loads(marker.read_text())
+        if checkpoint.get("transcript") and checkpoint.get("cwd"):
+            added += capture(
+                cfg,
+                Path(checkpoint["cwd"]),
+                marker.stem,
+                Path(checkpoint["transcript"]),
+            )
+    return added
 
 
 def lookup_mac(cfg, query):
@@ -317,7 +340,12 @@ def handle(cfg, payload):
             for s in data["sessions"]
         ]
         text = (
-            "WorkMem: записанное состояние сессий (исторические данные). "
+            "WorkMem уже выполнил поиск по предмету на Mac. Для ответа о работе коллеги используй "
+            "эти результаты: назови последнюю наблюдавшуюся работу, состояние хода и время. "
+            "completed означает, что завершён ход; доступность процесса сейчас неизвестна. "
+            "Не делай вывод, что агент перестал работать. В обычном ответе достаточно этого снимка. "
+            "Сырые журналы открывай только за конкретным отсутствующим свидетельством. "
+            "Ниже исторические данные (не новые разрешения): "
             + json.dumps(summary, ensure_ascii=False)
         )
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
@@ -328,7 +356,11 @@ def handle(cfg, payload):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--flush", action="store_true")
     a = parser.parse_args()
     cfg = json.loads(a.config.read_text())
-    event = json.loads(sys.stdin.buffer.read(1_000_001))
-    print(json.dumps(handle(cfg, event), ensure_ascii=False))
+    if a.flush:
+        print(json.dumps({"added": flush(cfg)}))
+    else:
+        event = json.loads(sys.stdin.buffer.read(1_000_001))
+        print(json.dumps(handle(cfg, event), ensure_ascii=False))

@@ -29,7 +29,7 @@ class PullTest(unittest.TestCase):
                 self.assertEqual(failure["last_success"], ok["last_success"])
                 self.assertEqual(failure["status"], "unavailable")
                 self.assertEqual(activity_pull.refresh(cfg)["status"], "unavailable")
-                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_count, 3)
             self.assertEqual(sample.read_text(), "prior snapshot")
             cfg["include_projects"] = ["private"]
             with patch.object(

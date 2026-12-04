@@ -57,6 +57,11 @@ def install(roots, runner=None):
     command = shlex.join(
         [sys.executable, str(runtime / "claude_activity.py"), "--config", str(config)]
     )
+    flusher = home / ".local/bin/workmem-activity-flush"
+    if flusher.exists() and "claude_activity.py" not in flusher.read_text():
+        raise ValueError("activity command path already in use")
+    atomic_write(flusher, "#!/bin/sh\nexec " + command + " --flush\n")
+    flusher.chmod(0o700)
     for event in ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"):
         groups = doc.setdefault("hooks", {}).setdefault(event, [])
         matches = [

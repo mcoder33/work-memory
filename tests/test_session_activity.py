@@ -19,23 +19,23 @@ class ActivityTest(unittest.TestCase):
             {
                 "type": "custom_tool_call",
                 "name": "exec",
-                "input": 'await tools.exec_command({workdir:"/tmp/zadolbator-go/.worktree/qa",cmd:"irrelevant"})',
+                "input": 'await tools.exec_command({workdir:"/tmp/kaktus-go/.worktree/qa",cmd:"irrelevant"})',
             },
         )
         self.final("Проверено")
         self.memory.sync()
         result = activity.lookup(
-            self.memory, "нужно пойти в задолбатор го, глянь кодекс там работает"
+            self.memory, "нужно пойти в кактус го, глянь кодекс там работает"
         )
         self.assertEqual([x["id"] for x in result], ["session-0001"])
         self.assertEqual(result[0]["match"], "workdir")
         self.assertEqual(result[0]["last_event"]["text"], "Проверено")
         self.assertEqual(result[0]["turn_state"], "completed")
         self.assertEqual(
-            activity.lookup(self.memory, "задолбатор го", project="elsewhere"), []
+            activity.lookup(self.memory, "кактус го", project="elsewhere"), []
         )
         self.config["include_projects"] = ["elsewhere"]
-        self.assertEqual(activity.lookup(self.memory, "задолбатор го"), [])
+        self.assertEqual(activity.lookup(self.memory, "кактус го"), [])
 
     def test_backfills_a_previously_imported_session(self):
         self.user("Сверь результат")

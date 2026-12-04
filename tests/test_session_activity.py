@@ -201,16 +201,91 @@ class ActivityTest(unittest.TestCase):
         archive.mkdir()
         self.config["sources"].append(str(archive))
         self.user("Source is visible")
+        self.write("turn_context", {"cwd": "/tmp/branch-go"})
+        self.final("Same source evidence")
         self.memory.sync()
-        original = self.memory.session_events("session-0001")[0]
+        original = self.memory.session_events("session-0001")[-1]
+        subject = activity.lookup(self.memory, "branch go")[0]["subject_event"]
+        self.assertEqual(subject["id"], original["id"])
         copy = archive / self.log.name
         copy.write_bytes(self.log.read_bytes())
         self.assertNotEqual(self.log.stat().st_ino, copy.stat().st_ino)
-        self.assertEqual(self.memory.sync()["added_events"], 0)
-        self.assertEqual(self.memory.show(original["id"])["source"], str(self.log))
+        for _ in range(2):
+            self.assertEqual(self.memory.sync()["added_events"], 0)
+            self.assertEqual(self.memory.show("session-0001")["source"], str(self.log))
+            self.assertEqual(self.memory.show(original["id"])["source"], str(self.log))
+            self.assertEqual(activity.lookup(self.memory, "branch go")[0]["subject_event"], subject)
         self.log.unlink()
+        for _ in range(2):
+            self.assertEqual(self.memory.sync()["added_events"], 0)
+            self.assertEqual(self.memory.show("session-0001")["source"], str(copy))
+            self.assertEqual(self.memory.show(original["id"]), {"type": "event", **dict(original), "source": str(copy)})
+            self.assertEqual(activity.lookup(self.memory, "branch go")[0]["subject_event"], subject)
+
+    def test_old_archive_copy_with_two_readable_sources_reconciles_session_evidence(self):
+        archive = self.root / "archived_sessions"
+        archive.mkdir()
+        self.config["sources"].append(str(archive))
+        self.user("Source is visible")
+        self.write("turn_context", {"cwd": "/tmp/legacy-copy-go"})
+        self.final("Source evidence before upgrade")
+        self.memory.sync()
+        expected = self.memory.session_events("session-0001")[-1]["id"]
+        copy = archive / self.log.name
+        copy.write_bytes(self.log.read_bytes())
+        stat = copy.stat()
+        with self.memory.db:
+            self.memory.db.execute("UPDATE sessions SET source=? WHERE id=?", (str(copy), "session-0001"))
+            self.memory.db.execute(
+                "INSERT INTO cursors SELECT ?,?,offset,line,session,?,? FROM cursors WHERE path=?",
+                (str(copy), f"{stat.st_dev}:{stat.st_ino}", stat.st_size, stat.st_mtime_ns, str(self.log)),
+            )
         self.assertEqual(self.memory.sync()["added_events"], 0)
-        self.assertEqual(self.memory.show(original["id"]), {"type": "event", **dict(original), "source": str(copy)})
+        self.assertEqual(self.memory.show("session-0001")["source"], str(self.log))
+        self.assertEqual(activity.lookup(self.memory, "legacy copy go")[0]["subject_event"]["id"], expected)
+
+    def test_live_log_continues_after_archive_copy_in_either_source_order(self):
+        for name, archive_first, live_late in (
+            ("native-first", False, False), ("archive-first", True, False),
+            ("live-late", True, True),
+        ):
+            with self.subTest(name=name):
+                archive = self.root / name / "archive"
+                live = self.root / name / "live"
+                archive.mkdir(parents=True)
+                live.mkdir()
+                sources = [archive, live] if archive_first else [live, archive]
+                self.config["sources"] = list(map(str, sources))
+                self.log = archive / "rollout-2026-10-15-duplicate.jsonl"
+                sid = f"session-{name}"
+                first_subject = f"{name}-initial-go"
+                next_subject = f"{name}-continued-go"
+                self.write("session_meta", {
+                    "id": sid, "cwd": "/projects/pilot", "source": "vscode",
+                    "timestamp": "2026-10-15T00:00:00Z",
+                })
+                self.user("ARC-42 initial request")
+                self.write("turn_context", {"cwd": f"/tmp/{first_subject}"})
+                self.final("Initial result")
+                archived = self.log
+                self.log = live / self.log.name
+                if not live_late:
+                    self.log.write_bytes(archived.read_bytes())
+                self.assertEqual(self.memory.sync()["added_events"], 2)
+                original = dict(self.memory.session_events(sid)[-1])
+                if live_late:
+                    self.log.write_bytes(archived.read_bytes())
+                    self.assertEqual(self.memory.sync()["added_events"], 0)
+                self.user("ARC-43 continuation")
+                self.write("turn_context", {"cwd": f"/tmp/{next_subject}"})
+                self.final("Result of the continuation")
+                self.assertEqual(self.memory.sync()["added_events"], 2)
+                self.assertEqual(self.memory.sync()["added_events"], 0)
+                self.assertEqual(self.memory.show(sid)["source"], str(self.log))
+                self.assertEqual(self.memory.show(original["id"]), {"type": "event", **original, "source": str(self.log)})
+                self.assertEqual(activity.lookup(self.memory, first_subject)[0]["subject_event"]["id"], original["id"])
+                self.assertEqual(activity.lookup(self.memory, next_subject)[0]["subject_event"]["text"], "Result of the continuation")
+                self.assertEqual(len(self.memory.session_events(sid)), 4)
 
     def test_native_turn_context_before_and_after_user_matches_that_turn(self):
         import sqlite3

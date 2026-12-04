@@ -344,7 +344,7 @@ def run_sync(cli, config_path, timeout_s):
         pass
 
 
-def build_context(cli, config_path, query, project, sid, quiet_writes):
+def build_context(cli, config_path, query, project, sid, quiet_writes, owner_activity=False):
     result = subprocess.run(
         [
             str(cli),
@@ -357,6 +357,7 @@ def build_context(cli, config_path, query, project, sid, quiet_writes):
             project,
             "--limit",
             "4",
+            *(["--owner-activity"] if owner_activity else []),
         ],
         capture_output=True,
         text=True,
@@ -523,7 +524,7 @@ def handle(payload, config_path, cli_path):
             atomic_write(hook_state_path, json.dumps(hook_state, ensure_ascii=False))
             run_sync(cli_path, config_path, 8)
             try:
-                text = build_context(cli_path, config_path, last_user_input or project, project, sid, quiet_writes)
+                text = build_context(cli_path, config_path, last_user_input or project, project, sid, quiet_writes, bool(config.get("activity_host")))
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 write_status(state_dir, event_name, sid, False, f"{type(exc).__name__}: {exc}")
                 return {}
@@ -543,7 +544,7 @@ def handle(payload, config_path, cli_path):
                 user_entries = [item for item in entries if item[1] == "user"]
                 query = user_entries[-1][3] if user_entries else project
             try:
-                text = build_context(cli_path, config_path, query, project, sid, quiet_writes)
+                text = build_context(cli_path, config_path, query, project, sid, quiet_writes, bool(config.get("activity_host")))
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 write_status(state_dir, event_name, sid, False, f"{type(exc).__name__}: {exc}")
                 return {}

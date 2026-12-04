@@ -47,7 +47,8 @@ def merge_hooks(original, additions):
 
 def context_text(memory, event):
     project = memory.project(event["cwd"])
-    context = memory.context(event.get("prompt", "")[:2000], project, 4)
+    context = memory.context(event.get("prompt", "")[:2000], project, 4,
+                             owner_activity=bool(memory.config.get("activity_host")))
     # Budget each part; never emit arbitrary-size notes or raw credentials.
     data = {"project": project, "tasks": context.get("tasks", []), "activity": context.get("activity", []),
             "working_memory": [{"path": x["path"], "text": x["text"][:2200]}

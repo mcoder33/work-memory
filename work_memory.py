@@ -561,6 +561,8 @@ class Memory:
             offset, line_no = len(first), 1
             if cursor and cursor["identity"] == identity and cursor["offset"] <= stat.st_size and cursor["session"] == sid:
                 offset, line_no = cursor["offset"], cursor["line"]
+            elif cursor:
+                self.db.execute("DELETE FROM activity_dirs WHERE session=?", (sid,))
             stream.seek(offset)
             service = self.db.execute("SELECT active FROM service_turns WHERE session=?", (sid,)).fetchone()
             service = bool(service[0]) if service and offset > len(first) else False
@@ -1009,9 +1011,9 @@ class Memory:
         from task_history import history
         return history(self, key, project, after, limit, match)
 
-    def context(self, query, project, limit=8):
+    def context(self, query, project, limit=8, owner_activity=False):
         from session_activity import lookup, status_request
-        activity = lookup(self,query,project=project,limit=4) if status_request(query) else []
+        activity = lookup(self,query,project=None if owner_activity else project,limit=4) if status_request(query) else []
         from task_history import TICKET
         tasks = []
         for key in list(dict.fromkeys(TICKET.findall(query.upper())))[:2]:
@@ -1200,6 +1202,8 @@ def main(argv=None):
     checkpoint.add_argument("--artifact", action="append", default=[])
     for name in ("search", "context"):
         p = sub.add_parser(name)
+        if name == "context":
+            p.add_argument("--owner-activity",action="store_true",help="Искать сессии по предмету во всех разрешённых областях")
         p.add_argument("query")
         p.add_argument("--project")
         p.add_argument("--limit", type=int, default=8)
@@ -1327,7 +1331,7 @@ def main(argv=None):
             elif args.command == "context":
                 if args.refresh:
                     memory.sync()
-                output(memory.context(args.query, args.project or memory.project(os.getcwd()), max(1, min(args.limit, 15))))
+                output(memory.context(args.query, args.project or memory.project(os.getcwd()), max(1, min(args.limit, 15)),args.owner_activity))
             elif args.command == "packet":
                 output(memory.packet(args.session, args.project, max(6000, min(args.chars, 60000))))
             elif args.command == "preferences":

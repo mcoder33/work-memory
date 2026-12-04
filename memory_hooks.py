@@ -47,9 +47,10 @@ def merge_hooks(original, additions):
 
 def context_text(memory, event):
     project = memory.project(event["cwd"])
-    context = memory.context(event.get("prompt", "")[:2000], project, 4)
+    context = memory.context(event.get("prompt", "")[:2000], project, 4,
+                             owner_activity=bool(memory.config.get("activity_host")))
     # Budget each part; never emit arbitrary-size notes or raw credentials.
-    data = {"project": project, "tasks": context.get("tasks", []),
+    data = {"project": project, "tasks": context.get("tasks", []), "activity": context.get("activity", []),
             "working_memory": [{"path": x["path"], "text": x["text"][:2200]}
                                for x in context["working_memory"][:1]],
             "relevant": [{"path": x["path"], "excerpt": x["excerpt"][:500]}
@@ -63,7 +64,7 @@ def context_text(memory, event):
                            for x in context["open_items"][:3]],
             "issues": context["issues"][:2]}
     encoded = redact(json.dumps(data, ensure_ascii=False))
-    for field in ("working_memory", "relevant", "open_items", "learning", "issues", "tasks"):
+    for field in ("working_memory", "relevant", "open_items", "learning", "issues", "tasks", "activity"):
         while len(encoded) > 6500 and data[field]:
             data[field].pop()
             data["truncated"] = True

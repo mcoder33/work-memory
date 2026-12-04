@@ -69,7 +69,7 @@ class InstallTest(unittest.TestCase):
         shutil.copyfile(Path(work_memory.__file__), repo / "work_memory.py")
         shutil.copyfile(Path(work_memory.__file__).with_name("learning.py"), repo / "learning.py")
         shutil.copyfile(Path(work_memory.__file__).with_name("skill_reflection.py"), repo / "skill_reflection.py")
-        for name in ("task_history.py", "project_mail.py", "peer_inbox.py"):
+        for name in ("task_history.py", "project_mail.py", "peer_inbox.py","session_activity.py","activity_pull.py"):
             shutil.copyfile(Path(work_memory.__file__).with_name(name), repo / name)
         self.run_install(repo=repo)
         cli = self.home / ".local/bin/work-memory"
@@ -89,6 +89,16 @@ class InstallTest(unittest.TestCase):
         self.assertIn("PreInvocation", json.loads(hooks.read_text())["work-memory"])
         self.run_install("--runtime-only", "--antigravity")
         self.assertEqual(cfg, json.loads(self.config.read_text()))
+
+    def test_enrol_activity_creates_only_sanitized_source_idempotently(self):
+        for _ in range(2):
+            self.run_install("--runtime-only","--activity-host","work-vm","--agent-instructions")
+        config=json.loads(self.config.read_text())
+        self.assertEqual(config["activity_host"],"work-vm")
+        spool=Path(config["state"])/"claude-activity/work-vm"
+        self.assertTrue(spool.is_dir())
+        self.assertEqual(config["sources"].count(str(spool)),1)
+        self.assertEqual(self.agents.read_text().count("## WorkMem: состояние сессий без номера задачи"),1)
 
     def test_unsupported_service_fails_before_changing_files(self):
         with patch.object(sys, "platform", "linux"):

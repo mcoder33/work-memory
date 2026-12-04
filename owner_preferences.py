@@ -115,14 +115,15 @@ def migrate_sources(memory):
         memory.db.execute("UPDATE sessions SET source=? WHERE id=?", (path, row["session"]))
 
 
+def preference_order(event):
+    source_id = event["source_id"]
+    step = ANTIGRAVITY_STEP.fullmatch(source_id) if event["client"] == "antigravity" else None
+    # Order independent sessions before comparing step numbers, which are local to one session.
+    return (event["timestamp"], event["client"], event["session"], int(step[1]) if step else -1, source_id)
+
+
 def already_current(previous, event):
-    if (previous["timestamp"] == event["timestamp"] and previous["client"] == event["client"] == "antigravity"
-            and previous["session"] == event["session"]):
-        before = ANTIGRAVITY_STEP.fullmatch(previous["source_id"])
-        after = ANTIGRAVITY_STEP.fullmatch(event["source_id"])
-        if before and after:
-            return int(before[1]) >= int(after[1])
-    return (previous["timestamp"], previous["source_id"]) >= (event["timestamp"], event["source_id"])
+    return preference_order(previous) >= preference_order(event)
 
 
 def owner_operation(event, source_id):

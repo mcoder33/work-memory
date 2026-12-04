@@ -207,6 +207,57 @@ class OwnerPreferencesTest(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM knowledge_history").fetchone()[0], 1)
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)
 
+    def test_tied_owner_events_choose_same_winner_in_every_delivery_order(self):
+        base = {"client": "antigravity", "session": "reader-alpha", "timestamp": "2026-12-04T09:00:00Z"}
+        a9 = dict(base, source_id="step:9", quote="Запомни, когда я говорю пряность, я имею в виду кардамон")
+        a10 = dict(base, source_id="step:10", quote="Исправляю, когда я говорю пряность, я имею в виду куркуму")
+        b2 = dict(base, session="reader-bravo", source_id="step:2",
+                  quote="Исправляю, когда я говорю пряность, я имею в виду паприку")
+        codex = dict(b2, client="codex", session="codex-001", source_id="01a21720-65fe-463a-b396-dc473503daf1")
+        newer_a9 = dict(a9, timestamp="2026-12-04T09:00:00.000001Z")
+        for events, winner in (((a9, a10, b2), b2), ((a9, a10, codex), codex), ((newer_a9, a10, b2), newer_a9)):
+            for arrival in permutations(events):
+                with (self.subTest(winner=winner["source_id"], arrival=[e["source_id"] for e in arrival]),
+                      tempfile.TemporaryDirectory() as tmp):
+                    root = Path(tmp)
+                    for event in arrival:
+                        prefs.exchange(root, [event])
+                    _, expected = prefs.validate(winner)
+                    self.assertEqual(prefs.exchange(root, []), [expected])
+                    self.assertEqual(prefs.exchange(root, list(reversed(arrival))), [expected])
+
+    def test_tied_deferred_candidates_settle_to_same_winner_in_mirror(self):
+        quote = "Запомни, когда я говорю пряность, я имею в виду кардамон"
+        pending = {"client": "claude", "session": "claude-001", "timestamp": "2026-12-04T09:00:01Z",
+                   "source_id": "pending:0123456789abcdef0123456789abcdef", "quote": quote}
+        native = dict(pending, source_id="claude-a", timestamp="2026-12-04T08:59:59Z",
+                      provisional_source_id=pending["source_id"])
+        base = {"client": "antigravity", "session": "reader-alpha", "timestamp": "2026-12-04T09:00:00Z"}
+        a9 = dict(base, source_id="step:9", quote="Исправляю, когда я говорю пряность, я имею в виду гвоздику")
+        a10 = dict(base, source_id="step:10", quote="Исправляю, когда я говорю пряность, я имею в виду куркуму")
+        b2 = dict(base, session="reader-bravo", source_id="step:2",
+                  quote="Исправляю, когда я говорю пряность, я имею в виду паприку")
+        for arrival in permutations((a9, a10, b2)):
+            with self.subTest(arrival=[e["source_id"] for e in arrival]), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                vault = root/"mirror-vault"
+                vault.mkdir()
+                mirror_cfg = {"vault": str(vault), "state": str(root/"mirror-state"), "sources": [], "since": "1970-01-01"}
+                config_file = root/"mirror.json"
+                config_file.write_text(json.dumps(mirror_cfg))
+                cfg = {"store": str(root/"authority"), "cache": str(root/"cache"), "mirror": str(config_file)}
+                prefs.refresh(cfg, [pending])
+                for event in arrival:
+                    self.assertEqual(prefs.refresh(cfg, [event])[0]["source_id"], pending["source_id"])
+                _, expected = prefs.validate(b2)
+                self.assertEqual(prefs.refresh(cfg, [native]), [expected])
+                self.assertEqual(prefs.refresh(cfg, list(reversed(arrival))), [expected])
+                mirror = prefs.Memory.read_snapshot(mirror_cfg)
+                try:
+                    self.assertEqual(prefs.active(mirror.db), [expected])
+                finally:
+                    mirror.close()
+
     def test_claude_native_and_provisional_can_arrive_in_either_outbox_order(self):
         for native_first in (True, False):
             with self.subTest(native_first=native_first), tempfile.TemporaryDirectory() as tmp:

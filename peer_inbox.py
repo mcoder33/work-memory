@@ -14,8 +14,8 @@ def remote(route, operation, *values):
             raise ValueError(f"invalid mailbox {field}")
     command = '"$HOME"/.local/bin/workmem-stealthbox ' + shlex.join([operation, route["project"], *values])
     try:
-        result = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
-                                 route["host"], command], capture_output=True, text=True, timeout=8)
+        result = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                                 route["host"], command], capture_output=True, text=True, timeout=18)
     except subprocess.TimeoutExpired:
         raise ValueError("Mailbox timed out; check status using the same message id") from None
     if result.returncode:

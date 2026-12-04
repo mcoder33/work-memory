@@ -1,6 +1,6 @@
 {
   "name": "work-memory",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Integration with local mcoder33/work-memory (Obsidian + SQLite shared memory): lifecycle hooks and agent rules.",
   "author": {
     "name": "mcoder33",

@@ -91,7 +91,7 @@ def install():
             return result
     if args.hooks or args.runtime_only:
         # Stable installed copy: switching the source checkout must not remove hooks.
-        modules = ("work_memory.py", "memory_hooks.py", "learning.py", "skill_reflection.py", "task_history.py", "project_mail.py", "peer_inbox.py")
+        modules = ("work_memory.py", "memory_hooks.py", "learning.py", "skill_reflection.py", "task_history.py", "project_mail.py", "peer_inbox.py", "owner_preferences.py")
         runtime = state / "runtime" / digest([(repo / p).read_text() for p in modules])[:16]
         for name in modules:
             atomic_write(runtime / name, (repo / name).read_text())

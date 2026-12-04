@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 HOME = Path.home()
 DEFAULT_CONFIG = HOME / ".config/work-memory/config.json"
 MAX_LINE = 8 * 1024 * 1024
@@ -732,8 +732,10 @@ class Memory:
             self.managed(self.session_path(session["id"]),
                          {"type": "session", "status": "observed", "workspace": session["project"], "subjects": subjects, "summary_state": quality["summary_state"], "project": session["project"], "created": session["started"][:10], "id": session["id"]}, body)
 
-    def render_knowledge(self):
-        for row in self.db.execute("SELECT * FROM knowledge"):
+    def render_knowledge(self, keys=None):
+        rows = (self.db.execute("SELECT * FROM knowledge") if keys is None else
+                (self.db.execute("SELECT * FROM knowledge WHERE key=?", (key,)).fetchone() for key in keys))
+        for row in rows:
             item = json.loads(row["payload"])
             body = f"# {item['title']}\n\nСтатус: `{item['status']}`. Область: `{item['project']}`.\n\n{item['body']}\n\n## Основания\n\n"
             for evidence in item["evidence"]:
@@ -1183,6 +1185,7 @@ def main(argv=None):
         p.add_argument("--limit", type=int, default=8)
         p.add_argument("--refresh", action="store_true", help="Сначала собрать новые события и обновить индекс")
     packet = sub.add_parser("packet")
+    sub.add_parser("preferences", help="Показать подтверждённые личные предпочтения владельца")
     task = sub.add_parser("task", help="Найти работу сессий по точному ключу задачи")
     task.add_argument("key")
     task.add_argument("--project")
@@ -1241,7 +1244,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         read_commands = {"status", "search", "context", "show", "packet", "source-show", "learning-show", "curate", "reflection-status", "skill-show", "skill-package"}
-        is_read = (args.command in read_commands or args.command in ("task", "mail-status")) and not getattr(args, "refresh", False)
+        is_read = (args.command in read_commands or args.command in ("task", "mail-status", "preferences")) and not getattr(args, "refresh", False)
         if args.command == "peer" and args.operation == "status":
             is_read = True
         if args.read_only and not is_read:
@@ -1262,6 +1265,11 @@ def main(argv=None):
             output({"config": str(args.config), "state_initialized": True})
             return 0
         config = load_config(args.config)
+        if args.command == "preferences" and config.get("owner_preferences"):
+            result = subprocess.run([str(Path.home() / ".local/bin/workmem-owner"), "--owner-config",
+                                     config["owner_preferences"], "list"], check=True, capture_output=True, text=True, timeout=16)
+            output(json.loads(result.stdout))
+            return 0
         if args.command == "peer":
             from peer_inbox import peer_command
             output(peer_command(config, args))
@@ -1293,6 +1301,9 @@ def main(argv=None):
                 output(memory.context(args.query, args.project or memory.project(os.getcwd()), max(1, min(args.limit, 15))))
             elif args.command == "packet":
                 output(memory.packet(args.session, args.project, max(6000, min(args.chars, 60000))))
+            elif args.command == "preferences":
+                from owner_preferences import active
+                output(active(memory.db))
             elif args.command == "task":
                 output(memory.task(args.key, args.project, args.after, max(1, min(args.limit, 50)), args.match))
             elif args.command.startswith("mail-"):

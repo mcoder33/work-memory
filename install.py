@@ -10,7 +10,7 @@ import shlex
 import subprocess
 import sys
 
-from work_memory import atomic_write, digest, durable_directory, main, now
+from work_memory import CORE_MODULES, atomic_write, digest, durable_directory, main, now
 from memory_hooks import definitions, merge_hooks
 
 LABEL = "local.work-memory.collect"
@@ -103,7 +103,7 @@ def install():
             return result
     if args.hooks or args.runtime_only:
         # Stable installed copy: switching the source checkout must not remove hooks.
-        modules = ("work_memory.py", "memory_hooks.py", "learning.py", "skill_reflection.py", "task_history.py", "project_mail.py", "peer_inbox.py", "owner_preferences.py","session_activity.py","activity_pull.py")
+        modules = (*CORE_MODULES, "memory_hooks.py")
         runtime = state / "runtime" / digest([(repo / p).read_text() for p in modules])[:16]
         for name in modules:
             atomic_write(runtime / name, (repo / name).read_text())

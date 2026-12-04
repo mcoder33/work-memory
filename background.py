@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from work_memory import DEFAULT_CONFIG, Memory, atomic_write, digest, load_config, now, redact, QUIET_POLICY
+from work_memory import CORE_MODULES, DEFAULT_CONFIG, Memory, atomic_write, digest, load_config, now, redact, QUIET_POLICY
 
 LABEL = 'local.work-memory.curator'
 DEFAULTS = {'enabled': True, 'idle_seconds': 1200, 'max_runs_per_day': 4,
@@ -546,7 +546,7 @@ def install(config, settings, enable=None, config_path=None):
         raise ValueError('Automatic scheduling currently requires macOS launchd; run/status work everywhere on POSIX')
     worker = Background(config, settings)
     repo = Path(__file__).resolve().parent
-    files = ('work_memory.py', 'learning.py', 'background.py', 'skill_reflection.py')
+    files = (*CORE_MODULES, 'background.py')
     runtime = worker.root / 'runtime' / digest([(repo / x).read_text() for x in files])[:16]
     for name in files:
         atomic_write(runtime / name, (repo / name).read_text())

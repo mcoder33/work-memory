@@ -18,7 +18,9 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
+CORE_MODULES = ("work_memory.py", "learning.py", "skill_reflection.py", "task_history.py",
+                "project_mail.py", "peer_inbox.py", "owner_preferences.py", "session_activity.py", "activity_pull.py")
 HOME = Path.home()
 DEFAULT_CONFIG = HOME / ".config/work-memory/config.json"
 MAX_LINE = 8 * 1024 * 1024

@@ -53,7 +53,7 @@ TRANS = str.maketrans(
     )
 )
 NOISE = set(
-    "нужно пойти в на по про для с там тут здесь сейчас уже еще что как чем кто где есть ли над этим этом проекте проект проектом репозитории репозиторий сессия сессии сессий агенты агент кодекс кодексе кодекса клод клода гугл google codex claude antigravity глянь покажи посмотри проверь работает работают работал делал делает делается занимается занят статус состояние работа работы делами".split()
+    "нужно пойти в на по про для с там тут здесь сейчас уже еще что как чем кто где есть ли над этим этом проекте проект проектом репозитории репозиторий сессия сессии сессий агенты агент кодекс кодексе кодекса клод клода гугл google codex claude antigravity кими kimi глянь покажи посмотри проверь работает работают работал делал делает делается занимается занят статус состояние работа работы делами".split()
 )
 JS_TOKEN = re.compile(
     r"""//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\])*"|'
@@ -61,7 +61,7 @@ JS_TOKEN = re.compile(
     re.S | re.X,
 )
 STATUS_INTENT = re.compile(
-    r"кодекс|codex|клод|claude|агент|сесси|antigravity|гугл", re.I
+    r"кодекс|codex|клод|claude|агент|сесси|antigravity|гугл|кими|kimi", re.I
 )
 ACTION = re.compile(
     r"работ|статус|состоян|дела|дел[аеи]|занят|глянь|посмотр|найди|найти|покажи|progress|status|working",
@@ -475,6 +475,7 @@ def lookup(memory, query, project=None, client=None, limit=8):
                 ("codex", r"\b(?:кодекс\w*|codex)\b"),
                 ("claude", r"\b(?:клод\w*|claude)\b"),
                 ("antigravity", r"\b(?:гугл\w*|google|antigravity)\b"),
+                ("kimi", r"\b(?:кими\w*|kimi\w*)\b"),
             )
             if re.search(pattern, query, re.I)
         ]
@@ -519,7 +520,8 @@ def lookup(memory, query, project=None, client=None, limit=8):
     )
     results = []
     for s in rows:
-        name = Path(s["source"]).name
+        path = Path(s["source"])
+        name = path.name
         agent = (
             "antigravity"
             if name.startswith("ag-")
@@ -527,6 +529,8 @@ def lookup(memory, query, project=None, client=None, limit=8):
             if name.startswith("claude-")
             else "codex"
             if name.startswith("rollout-")
+            else "kimi"
+            if path.parent.name == "kimi-sessions"
             else "unknown"
         )
         if client and agent != client:

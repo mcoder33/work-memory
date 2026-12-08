@@ -129,6 +129,25 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['catalog']['status'], 'unknown')
 
+    def test_replaces_old_sessions_guidance_without_duplicate(self):
+        old_guidance = (
+            "Если назван клиент, сразу передай --agent claude, --agent codex или --agent antigravity "
+            "в sessions. Добавляй --project только при явно заданной области WorkMem: "
+            "проект работы и каталог старта сессии могут различаться. "
+            "Для подробностей открой show по ID события из результата."
+        )
+        self.agents.write_text(
+            "## WorkMem: состояние сессий без номера задачи\n\n"
+            + old_guidance
+            + "\n\nСуществующий текст.\n"
+        )
+        self.run_install("--agent-instructions")
+        self.run_install("--agent-instructions")
+        text = self.agents.read_text()
+        self.assertEqual(text.count(old_guidance), 0)
+        self.assertEqual(text.count("--agent kimi"), 1)
+        self.assertIn("Существующий текст.", text)
+
 
 if __name__ == "__main__":
     unittest.main()

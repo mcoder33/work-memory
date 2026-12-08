@@ -381,3 +381,36 @@ class ActivityTest(unittest.TestCase):
         self.assertEqual(
             activity.lookup(self.memory, "violet box")[0]["match"], "title"
         )
+
+    def test_kimi_sessions_are_named_and_filtered(self):
+        self.user("Codex работает в pilot")
+        self.final("Codex завершил")
+        kimi_dir = self.root / "kimi-sessions"
+        kimi_dir.mkdir()
+        self.config["sources"].append(str(kimi_dir))
+        self.memory.close()
+        self.memory = test_memory.Memory(self.config)
+        self.log = kimi_dir / "session_kimi-0001.jsonl"
+        self.write(
+            "session_meta",
+            {
+                "id": "session_kimi-0001",
+                "cwd": "/projects/pilot",
+                "source": "kimi",
+                "timestamp": "2026-10-15T00:00:00Z",
+            },
+        )
+        self.user("Проверь релиз")
+        self.final("Готово")
+        self.memory.sync()
+
+        kimi_only = activity.lookup(self.memory, "pilot", client="kimi")
+        self.assertEqual([x["id"] for x in kimi_only], ["session_kimi-0001"])
+        self.assertEqual(kimi_only[0]["agent"], "kimi")
+
+        codex_only = activity.lookup(self.memory, "pilot", client="codex")
+        self.assertEqual([x["id"] for x in codex_only], ["session-0001"])
+
+        auto_kimi = activity.lookup(self.memory, "глянь кими в pilot что делает")
+        self.assertEqual([x["id"] for x in auto_kimi], ["session_kimi-0001"])
+        self.assertEqual(auto_kimi[0]["agent"], "kimi")

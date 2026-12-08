@@ -196,12 +196,19 @@ def install():
                     "из подключённых источников используй sessions --refresh. Сверяй время последнего "
                     "события и причину совпадения; завершённый ход не подтверждает завершение всей задачи.\n")
             atomic_write(path, original.rstrip() + rule, expected=digest(original))
-        guidance = ("Если назван клиент, сразу передай --agent claude, --agent codex или --agent antigravity "
+        old_guidance = ("Если назван клиент, сразу передай --agent claude, --agent codex или --agent antigravity "
+                        "в sessions. Добавляй --project только при явно заданной области WorkMem: "
+                        "проект работы и каталог старта сессии могут различаться. "
+                        "Для подробностей открой show по ID события из результата.")
+        guidance = ("Если назван клиент, сразу передай --agent claude, --agent codex, --agent antigravity или --agent kimi "
                     "в sessions. Добавляй --project только при явно заданной области WorkMem: "
                     "проект работы и каталог старта сессии могут различаться. "
                     "Для подробностей открой show по ID события из результата.")
         original = path.read_text()
-        if guidance not in original and marker + "\n\n" in original:
+        if old_guidance in original:
+            updated = original.replace(old_guidance, guidance, 1)
+            atomic_write(path, updated, expected=digest(original))
+        elif guidance not in original and marker + "\n\n" in original:
             updated = original.replace(marker + "\n\n",marker + "\n\n" + guidance + "\n\n",1)
             atomic_write(path, updated, expected=digest(original))
     if args.service:

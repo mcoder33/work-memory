@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 CORE_MODULES = ("work_memory.py", "learning.py", "skill_reflection.py", "task_history.py",
                 "project_mail.py", "peer_inbox.py", "owner_preferences.py", "session_activity.py", "activity_pull.py")
 HOME = Path.home()
@@ -1326,7 +1326,7 @@ def main(argv=None):
     task = sub.add_parser("task", help="Найти работу сессий по точному ключу задачи")
     sessions = sub.add_parser("sessions", help="Состояние сессий по названию проекта или предмету работы")
     sessions.add_argument("query")
-    sessions.add_argument("--agent", choices=("claude","codex","antigravity"))
+    sessions.add_argument("--agent", choices=("claude","codex","antigravity","kimi"))
     sessions.add_argument("--project")
     sessions.add_argument("--limit",type=int,default=8)
     sessions.add_argument("--refresh",action="store_true")

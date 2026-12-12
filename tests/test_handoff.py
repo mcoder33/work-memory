@@ -40,6 +40,16 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(self.run_command('handoff', 'session-0001')['events'], [])
         self.assertEqual(len(self.run_command('handoff', 'session-0001', '--include', events[0]['id'])['events']), 1)
 
+    def test_handoff_redacts_fields_before_json_encoding(self):
+        self.user('Проверить token=synthetic-secret')
+        self.memory.sync()
+        event = self.memory.session_events('session-0001')[0]
+        preview = self.run_command('handoff', 'session-0001', '--include', event['id'])
+        encoded = json.dumps(preview, ensure_ascii=False)
+        self.assertNotIn('synthetic-secret', encoded)
+        self.assertIn('token=[REDACTED]', preview['events'][0]['text'])
+        self.assertEqual(json.loads(encoded), preview)
+
     def test_read_only_old_database_has_no_bookmarks_and_handoff_writes_nothing(self):
         self.user('Задача')
         self.memory.sync()

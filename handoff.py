@@ -1,7 +1,7 @@
 """Explicit bookmarks and a local preview; never sends data to another session."""
 import json
 
-from work_memory import now, redact
+from work_memory import now, redact_fields
 
 
 def register(sub):
@@ -83,9 +83,11 @@ def shorten_preview(data):
 
 
 def bounded_preview(data, chars):
-    # Include pretty-printing, escaping, redaction and CLI's trailing newline.
+    # Redact complete values before shortening them or encoding JSON.
+    data = redact_fields(data)
+    # Include pretty-printing, escaping and CLI's trailing newline.
     def encode():
-        return redact(json.dumps(data, ensure_ascii=False, indent=2))
+        return json.dumps(data, ensure_ascii=False, indent=2)
     while len(encode()) + 1 > chars:
         data['truncated'] = True
         if shorten_preview(data):
@@ -94,7 +96,7 @@ def bounded_preview(data, chars):
             raise ValueError('Метаданные превышают --chars; увеличьте бюджет')
         data['events'].pop()
         data['omitted_events'] += 1
-    return json.loads(encode())
+    return data
 
 
 def run(memory, args):

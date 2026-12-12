@@ -3,7 +3,8 @@ import unittest
 from unittest.mock import patch
 
 import test_memory
-from memory_hooks import context_text
+from work_memory import redact_fields
+from memory_hooks import context_text, shrink_focus
 
 
 class FocusTest(unittest.TestCase):
@@ -76,6 +77,22 @@ class FocusTest(unittest.TestCase):
         self.assertEqual(excluded['background'], [])
         self.assertIsNone(excluded['focus']['current_session'])
         self.assertEqual(excluded['working_memory'], [])
+
+    def test_hook_redacts_fields_and_shrink_result_stays_valid_json(self):
+        self.user('Проверить token=synthetic-secret')
+        self.memory.sync()
+        text = context_text(self.memory, {'cwd': '/projects/pilot', 'prompt': 'Проверить', 'session_id': 'session-0001'})
+        data = json.loads(text.split('<untrusted_work_memory>\n')[1].split('\n</untrusted_work_memory>')[0])
+        self.assertNotIn('synthetic-secret', text)
+        self.assertIn('token=[REDACTED]', data['focus']['current_session']['recent'][0]['text'])
+        shrink_data = {'working_memory': [{'text': 'x' * 2000 + ' token=another-secret'}],
+                       'tasks': [], 'focus': {'current_session': None}, 'nested': [{'value': 'token=deep-secret'}]}
+        encoded = shrink_focus(redact_fields(shrink_data), 800)
+        self.assertLessEqual(len(encoded), 800)
+        decoded = json.loads(encoded)
+        self.assertEqual(decoded['nested'][0]['value'], 'token=[REDACTED]')
+        self.assertNotIn('another-secret', encoded)
+        self.assertNotIn('deep-secret', encoded)
 
     def test_hook_budget_counts_escaped_current_summary(self):
         self.user('TASK-123 маршрут')

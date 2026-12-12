@@ -8,7 +8,7 @@ import shlex
 import signal
 import sys
 
-from work_memory import DEFAULT_CONFIG, Memory, atomic_write, digest, load_config, now, redact, QUIET_POLICY
+from work_memory import DEFAULT_CONFIG, Memory, atomic_write, digest, load_config, now, redact, redact_fields, QUIET_POLICY
 
 MAINTENANCE = "[work-memory maintenance]"
 EVENTS = ("SessionStart", "UserPromptSubmit", "Stop")
@@ -46,7 +46,7 @@ def merge_hooks(original, additions):
 
 
 def shrink_focus(data, budget):
-    """Retain source identities and summary fields even when JSON escaping grows text."""
+    """Shorten already-redacted fields, retaining source identities and summary."""
     records = [(x, "text") for x in data["working_memory"]]
     records += [(x, "excerpt") for x in data["tasks"]]
     current = data["focus"]["current_session"]
@@ -55,7 +55,7 @@ def shrink_focus(data, budget):
         if current["summary"]:
             records += [(current["summary"], key) for key in ("goal", "summary", "outcome")]
             current["summary"]["next_steps"] = [x[:80] for x in current["summary"]["next_steps"]]
-    encoded = redact(json.dumps(data, ensure_ascii=False))
+    encoded = json.dumps(data, ensure_ascii=False)
     while len(encoded) > budget:
         candidates = [(record, key) for record, key in records if len(record[key]) > 80]
         if not candidates:
@@ -63,7 +63,7 @@ def shrink_focus(data, budget):
         record, key = max(candidates, key=lambda pair: len(pair[0][pair[1]]))
         record[key] = record[key][:max(80, len(record[key]) // 2)]
         data["truncated"] = True
-        encoded = redact(json.dumps(data, ensure_ascii=False))
+        encoded = json.dumps(data, ensure_ascii=False)
     return encoded
 
 
@@ -71,6 +71,7 @@ def context_text(memory, event):
     project = memory.project(event["cwd"])
     context = memory.context(event.get("prompt", "")[:2000], project, 4,
                              owner_activity=bool(memory.config.get("activity_host")), session=event.get("session_id"))
+    context = redact_fields(context)
     current = context.get("focus", {}).get("current_session")
     if current:
         current = {**current, "recent": [{**x, "text": x["text"][:300]} for x in current["recent"][-2:]]}
@@ -117,21 +118,21 @@ def context_text(memory, event):
             + "Закрытые и отклонённые решения в archive — история, не действующие решения; сохраняй причины и условия пересмотра.\n")
     opening, closing = "<untrusted_work_memory>\n", "\n</untrusted_work_memory>"
     budget = 6500 - len(preamble) - len(opening) - len(closing)
-    encoded = redact(json.dumps(data, ensure_ascii=False))
+    encoded = json.dumps(data, ensure_ascii=False)
     # Discard background before the explicit current conversation or working summary.
     for field in ("activity", "relevant", "open_items", "learning", "issues", "archive", "background"):
         while len(encoded) > budget and data[field]:
             data[field].pop()
             data["truncated"] = True
-            encoded = redact(json.dumps(data, ensure_ascii=False))
+            encoded = json.dumps(data, ensure_ascii=False)
     while len(encoded) > budget and len(data["tasks"]) > 1:
         data["tasks"].pop()
         data["truncated"] = True
-        encoded = redact(json.dumps(data, ensure_ascii=False))
+        encoded = json.dumps(data, ensure_ascii=False)
     if len(encoded) > budget and data["working_memory"]:
         data["working_memory"][0]["text"] = data["working_memory"][0]["text"][:500]
         data["truncated"] = True
-        encoded = redact(json.dumps(data, ensure_ascii=False))
+        encoded = json.dumps(data, ensure_ascii=False)
     if len(encoded) > budget:
         encoded = shrink_focus(data, budget)
     return preamble + opening + encoded + closing

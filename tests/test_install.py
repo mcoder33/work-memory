@@ -63,13 +63,24 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_text(), "Existing user rule.\n")
 
+    def test_runtime_includes_recall_and_transfer_commands(self):
+        self.run_install("--runtime-only")
+        cli = self.home / ".local/bin/work-memory"
+        for command in ("search", "handoff", "bookmark"):
+            result = subprocess.run([str(cli), "--config", str(self.config), command, "--help"],
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            if command == "search":
+                self.assertIn("--file", result.stdout)
+                self.assertIn("--semantic", result.stdout)
+        runtime, = (self.home / ".local/share/work-memory/runtime").iterdir()
+        for name in ("recall.py", "semantic.py", "handoff.py"):
+            self.assertTrue((runtime / name).is_file(), name)
+
     def test_installed_wrapper_handles_clone_and_home_paths_with_spaces(self):
         repo = self.root / "clone with spaces"
         repo.mkdir()
-        shutil.copyfile(Path(work_memory.__file__), repo / "work_memory.py")
-        shutil.copyfile(Path(work_memory.__file__).with_name("learning.py"), repo / "learning.py")
-        shutil.copyfile(Path(work_memory.__file__).with_name("skill_reflection.py"), repo / "skill_reflection.py")
-        for name in ("task_history.py", "project_mail.py", "peer_inbox.py","session_activity.py","activity_pull.py"):
+        for name in work_memory.CORE_MODULES:
             shutil.copyfile(Path(work_memory.__file__).with_name(name), repo / name)
         self.run_install(repo=repo)
         cli = self.home / ".local/bin/work-memory"

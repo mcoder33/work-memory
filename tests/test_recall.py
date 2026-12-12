@@ -150,3 +150,29 @@ class RecallTest(unittest.TestCase):
             self.m.db.execute('INSERT INTO search VALUES(?,?,?)', ('foreign', 'other', 'zirconium'))
         self.m.config['include_projects'] = ['pilot']
         self.assertEqual(self.m.find('zirconium'), [])
+
+    def test_file_dotfiles_relative_absolute_and_not_other_directory(self):
+        for text, target in [
+            ('Discuss .env', '.env'),
+            ('Discuss .gitignore', '.gitignore'),
+            ('Discuss /projects/pilot/.env', '.env'),
+        ]:
+            with self.subTest(text=text):
+                self.add(text)
+                hits = self.m.find('', 'pilot', file=target)
+                self.assertTrue(any(self.m.show(h['event_id'])['text'] == text for h in hits))
+        self.assertEqual(self.m.find('', 'pilot', file='other/.env'), [])
+        self.assertEqual(self.m.find('', 'pilot', file='.env.local'), [])
+
+    def test_file_quoted_paths_with_spaces_match_whole_path_only(self):
+        for quote in ['"', "'", '`']:
+            text = 'Discuss ' + quote + 'src/my file.py' + quote
+            self.add(text)
+            with self.subTest(quote=quote):
+                hits = self.m.find('', 'pilot', file='src/my file.py')
+                self.assertTrue(any(self.m.show(h['event_id'])['text'] == text for h in hits))
+        self.assertEqual(self.m.find('', 'pilot', file='my file.py'), [])
+        self.assertEqual(self.m.find('', 'pilot', file='file.py'), [])
+        self.assertEqual(self.m.find('', 'pilot', file='other/my file.py'), [])
+        self.add('Discuss `other/Dockerfile`')
+        self.assertEqual(self.m.find('', 'pilot', file='Dockerfile'), [])

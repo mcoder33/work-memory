@@ -6,7 +6,8 @@ import re
 
 ROLES = "('user','assistant','interaction')"
 STOPS = {'да', 'нет', 'ок', 'готово', 'спасибо', 'давай', 'все', 'всё', 'это', 'как', 'что', 'для', 'the', 'and'}
-PATH = re.compile(r"(?<![\w/])(?:/?(?:[\w.~-]+/)+[\w~-]+(?:\.[\w~-]+)*|/[\w~-]+(?:\.[\w~-]+)*|[\w~-]+(?:\.[\w~-]+)+)")
+PATH = re.compile(r"(?<![\w./])(?:/?(?:[\w.~-]+/)+\.?[\w~-]+(?:\.[\w~-]+)*|/\.?[\w~-]+(?:\.[\w~-]+)*|\.[\w~-]+(?:\.[\w~-]+)*|[\w~-]+(?:\.[\w~-]+)+)")
+QUOTED = re.compile(r"(?P<quote>[\"'`])(?P<path>[^\n]*?)(?P=quote)")
 
 
 def terms(query):
@@ -134,6 +135,21 @@ def normalized_path(path, cwd):
     return posixpath.normpath(path if path.startswith('/') else posixpath.join(cwd, path))
 
 
+def mentioned_paths(text, basename):
+    # Consume quoted spans whole so "other/my file.py" cannot yield "file.py".
+    paths = []
+
+    def quoted(match):
+        paths.append(re.sub(r':\d+(?::\d+)?$', '', match['path']))
+        return ' ' * len(match.group())
+
+    unquoted = QUOTED.sub(quoted, text)
+    paths.extend(match.group() for match in PATH.finditer(unquoted))
+    if '.' not in basename and re.search(r'(?<![\w./])' + re.escape(basename) + r'(?![\w./])', unquoted):
+        paths.append(basename)
+    return paths
+
+
 def file_search(memory, file, project=None, limit=8):
     if not project:
         raise ValueError('Поиск по файлу требует --project для изоляции сессий')
@@ -142,10 +158,7 @@ def file_search(memory, file, project=None, limit=8):
     hits = []
     for row in event_rows(memory, project, terms(posixpath.basename(file))):
         target = normalized_path(file, row['cwd'])
-        paths = [match.group() for match in PATH.finditer(row['text'])]
-        basename = posixpath.basename(file)
-        if '.' not in basename and re.search(r'(?<![\w./])' + re.escape(basename) + r'(?![\w./])', row['text']):
-            paths.append(basename)
+        paths = mentioned_paths(row['text'], posixpath.basename(file))
         if any(normalized_path(path, row['cwd']) == target for path in paths):
             hit = event_hit(memory, row, [file])
             hit.update(relation='file_mention', mentioned_file=target)

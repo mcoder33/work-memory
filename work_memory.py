@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.11.0"
+VERSION = "0.11.1"
 CORE_MODULES = ("work_memory.py", "recall.py", "semantic.py", "handoff.py",
                 "learning.py", "skill_reflection.py", "task_history.py",
                 "project_mail.py", "peer_inbox.py", "owner_preferences.py", "session_activity.py", "activity_pull.py")

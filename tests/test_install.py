@@ -74,7 +74,7 @@ class InstallTest(unittest.TestCase):
                 self.assertIn("--file", result.stdout)
                 self.assertIn("--semantic", result.stdout)
         runtime, = (self.home / ".local/share/work-memory/runtime").iterdir()
-        for name in ("recall.py", "semantic.py", "handoff.py"):
+        for name in ("recall.py", "semantic.py", "handoff.py", "hook_jobs.py"):
             self.assertTrue((runtime / name).is_file(), name)
 
     def test_installed_wrapper_handles_clone_and_home_paths_with_spaces(self):

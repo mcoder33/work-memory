@@ -13,12 +13,13 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
-VERSION = "0.11.0"
+VERSION = "0.11.1"
 CORE_MODULES = ("work_memory.py", "recall.py", "semantic.py", "handoff.py",
                 "learning.py", "skill_reflection.py", "task_history.py",
                 "project_mail.py", "peer_inbox.py", "owner_preferences.py", "session_activity.py", "activity_pull.py")
@@ -181,11 +182,11 @@ def atomic_write(path, text, expected=None):
     return True
 
 
-def load_config(path):
+def load_config(path, *, check_vault=True):
     config = json.loads(Path(path).expanduser().read_text())
     for key in ("vault", "state"):
-        config[key] = str(Path(config[key]).expanduser().resolve())
-    if not Path(config["vault"]).is_dir():
+        config[key] = str(Path(config[key]).expanduser().resolve() if check_vault else Path(config[key]).expanduser().absolute())
+    if check_vault and not Path(config["vault"]).is_dir():
         raise ValueError("Vault недоступен; новое хранилище вместо него не создаётся")
     return config
 
@@ -215,10 +216,11 @@ def note_meta(text, name):
 
 class Memory:
     @classmethod
-    def read_snapshot(cls, config, *, timeout=3.0):
+    def read_snapshot(cls, config, *, timeout=3.0, copy=True):
         """SQLite read transaction + supported backup API, including committed WAL pages.
 
-        No schema migration, recovery, index refresh or raw source reads. SQLite may
+        copy=False keeps a bounded read transaction for hooks instead of copying
+        the entire database. No migration, recovery, index refresh or raw reads. SQLite may
         coordinate through its own WAL/SHM files; no application data is written.
         """
         state = Path(config["state"])
@@ -232,20 +234,28 @@ class Memory:
         def progress(status, remaining, total):
             if time.monotonic() >= deadline:
                 raise TimeoutError("Истекло время read-only snapshot; writer/SQLite busy. Повторите чтение, без автоматического recover")
+        source = None
         try:
             # mode=ro refuses missing state and all database writes. Do not use
             # immutable=1 here: it can silently ignore committed WAL pages.
-            with contextlib.closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True,
-                                                    timeout=timeout)) as source:
+            source = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)
+            with contextlib.closing(source) if copy else contextlib.nullcontext(source):
                 source.execute("PRAGMA query_only=ON")
                 source.execute("BEGIN")
                 source.execute("SELECT count(*) FROM sqlite_schema").fetchone()
-                source.backup(memory.db, pages=256, progress=progress, sleep=0.01)
+                if copy:
+                    source.backup(memory.db, pages=256, progress=progress, sleep=0.01)
+                else:
+                    memory.db.close()
+                    memory.db = source
+                    memory.db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             memory.snapshot_at = now()
             memory.db.row_factory = sqlite3.Row
             memory.db.execute("PRAGMA query_only=ON")
         except BaseException:
             memory.db.close()
+            if source is not None:
+                source.close()
             raise
         from learning import Learning
         from skill_reflection import SkillReflection
@@ -256,7 +266,9 @@ class Memory:
             helper.m, helper.db = memory, memory.db
         return memory
 
-    def __init__(self, config):
+    def __init__(self, config, *, index_notes=True, skip_dataless=False):
+        self.index_notes = index_notes
+        self.skip_dataless = skip_dataless
         self.config = config
         self.vault = Path(config["vault"])
         self.state = Path(config["state"])
@@ -362,15 +374,17 @@ class Memory:
             with self.db:
                 yield
             self.replay_outbox()
-            with self.db:
-                self.index()
+            if self.index_notes:
+                with self.db:
+                    self.index()
 
     def recover(self):
         with self.lock():
             self.replay_outbox()
             # Also repairs an index interrupted after the last file was acknowledged.
-            with self.db:
-                self.index()
+            if self.index_notes:
+                with self.db:
+                    self.index()
 
     def outbox_target(self, kind, relative):
         if kind not in ("note", "checkpoint"):
@@ -421,6 +435,8 @@ class Memory:
             label = row["path"] if row["kind"] == "note" else "checkpoint:" + row["path"]
             try:
                 path = self.outbox_target(row["kind"], row["path"])
+                if self.dataless(path):
+                    continue  # Keep the durable publication intent until the file is local.
                 current = path.read_text() if path.exists() else None
                 content = self.merge_publication(row, current)
                 atomic_write(path, content, expected=digest(current or ""))
@@ -449,7 +465,7 @@ class Memory:
             try:
                 git = subprocess.run(
                     ["git", "-C", str(original), "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
-                    capture_output=True, text=True, timeout=3,
+                    capture_output=True, text=True, timeout=getattr(self, "project_timeout", 3),
                 )
                 if git.returncode == 0:
                     checkout, common = map(Path, git.stdout.splitlines())
@@ -500,9 +516,16 @@ class Memory:
             if old_project == row["project"]:
                 self.db.execute("UPDATE sessions SET project=? WHERE id=?", (project, row["id"]))
 
+    def dataless(self, path):
+        """Background collection leaves File Provider placeholders on disk."""
+        return (self.skip_dataless and path.exists() and
+                bool(getattr(path.stat(), "st_flags", 0) & getattr(stat, "SF_DATALESS", 0x40000000)))
+
     def managed(self, relative, fields, body):
         """Only replace our block. Human edits inside it become a visible conflict."""
         path = self.outbox_target("note", relative)
+        if self.dataless(path):
+            return False  # A later local/manual sync can publish without hydrating here.
         if self.db.execute("SELECT 1 FROM file_outbox WHERE kind='note' AND path=?", (relative,)).fetchone():
             return False  # Preserve the unresolved publication and its evidence of human edits.
         start, end = "<!-- work-memory:start -->", "<!-- work-memory:end -->"
@@ -991,9 +1014,14 @@ class Memory:
                 continue
             if any(p.startswith(".") for p in path.relative_to(self.vault).parts) or path.is_symlink():
                 continue
-            if path.stat().st_size > 2 * 1024 * 1024:
+            metadata = path.stat()
+            if metadata.st_size > 2 * 1024 * 1024:
                 continue
             seen.add(relative)
+            # macOS File Provider/iCloud placeholders must never be hydrated by
+            # background indexing. Retain their previous committed search entry.
+            if self.skip_dataless and getattr(metadata, "st_flags", 0) & getattr(stat, "SF_DATALESS", 0x40000000):
+                continue
             text = redact(path.read_text())
             value = digest(text)
             old = self.db.execute("SELECT hash FROM documents WHERE path=?", (relative,)).fetchone()

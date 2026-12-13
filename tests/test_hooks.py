@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import test_memory
 from memory_hooks import MAINTENANCE, definitions, handle, merge_hooks
+from hook_jobs import process
 import install
 
 
@@ -20,8 +21,9 @@ class HookTest(unittest.TestCase):
         return {"hook_event_name": name, "session_id": "session-0001",
                 "cwd": "/projects/pilot", "turn_id": "turn-1", **extra}
 
-    def test_start_catches_up_and_marks_history_untrusted(self):
+    def test_start_reads_ready_context_and_marks_history_untrusted(self):
         self.user("Нужно восстановление")
+        self.memory.sync()
         out = handle(self.memory, self.event("SessionStart", source="compact"))
         self.assertEqual(len(self.memory.session_events("session-0001")), 1)
         text = out["hookSpecificOutput"]["additionalContext"]
@@ -31,11 +33,12 @@ class HookTest(unittest.TestCase):
 
     def test_stop_captures_final_without_continuation(self):
         self.user("Сделай задачу")
+        self.memory.sync()
         event = self.event("Stop", last_assistant_message="Результат выполнен")
-        self.assertEqual(handle(self.memory, event), {})
+        self.assertTrue(process(self.memory, event))
         packet = self.memory.packet("session-0001")
         self.assertTrue(any("Результат выполнен" in x["text"] for x in packet["events"]))
-        self.assertEqual(handle(self.memory, event), {})
+        self.assertTrue(process(self.memory, event))
         self.assertNotIn("decision", handle(self.memory, self.event("Stop", stop_hook_active=True)))
         result = packet["result_template"]
         result.update(goal="Задача", summary="Сделано", outcome="Готово", next_steps=[])
@@ -50,7 +53,8 @@ class HookTest(unittest.TestCase):
 
     def test_missing_session_and_missing_turn_fail_open(self):
         out = handle(self.memory, self.event("Stop", session_id="missing-0001"))
-        self.assertIn("systemMessage", out)
+        self.assertEqual(out, {})
+        self.assertFalse(process(self.memory, self.event("Stop", session_id="missing-0001", last_assistant_message="pending")))
         out = handle(self.memory, self.event("Stop", turn_id=None))
         self.assertNotIn("decision", out)
 
@@ -103,11 +107,14 @@ class HookTest(unittest.TestCase):
 
     def test_stop_receipt_survives_process_restart(self):
         self.user("Сохрани")
+        self.memory.sync()
         event = self.event("Stop", last_assistant_message="Сохранено")
-        self.assertEqual(handle(self.memory, event), {})
+        self.assertTrue(process(self.memory, event))
+        before = len(self.memory.session_events("session-0001"))
         self.memory.close()
         self.memory = test_memory.Memory(self.config)
-        self.assertEqual(handle(self.memory, event), {})
+        self.assertTrue(process(self.memory, event))
+        self.assertEqual(len(self.memory.session_events("session-0001")), before)
 
     def test_prompt_context_redacts_note_secrets(self):
         self.user("Настройка")
@@ -135,11 +142,12 @@ class HookTest(unittest.TestCase):
 
     def test_stop_write_failure_is_retried_without_receipt_claim(self):
         self.user("Сохрани результат")
+        self.memory.sync()
         event = self.event("Stop", last_assistant_message="Результат")
         with patch.object(self.memory, "checkpoint", side_effect=OSError("disk unavailable")):
             with self.assertRaises(OSError):
-                handle(self.memory, event)
-        self.assertEqual(handle(self.memory, event), {})
+                process(self.memory, event)
+        self.assertTrue(process(self.memory, event))
         self.assertTrue(any("Результат" in e["text"] for e in self.memory.packet("session-0001")["events"]))
 
     def test_real_user_quote_of_hook_envelope_is_retained(self):

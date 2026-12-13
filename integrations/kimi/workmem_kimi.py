@@ -164,7 +164,7 @@ def run():
     forwarded["transcript_path"] = str(transcript)
     delegate = args.delegate.expanduser().resolve(strict=True)
     result = subprocess.run(
-        [sys.executable, str(delegate), "--config", str(config_path)],
+        [sys.executable, str(delegate), "--config", str(config_path), "--synchronous"],
         input=json.dumps(forwarded, ensure_ascii=False),
         text=True,
         capture_output=True,

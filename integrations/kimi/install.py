@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from work_memory import CORE_MODULES
 
-MODULES = (*CORE_MODULES, "memory_hooks.py")
+MODULES = (*CORE_MODULES, "memory_hooks.py", "hook_jobs.py")
 
 
 def put(path, data, mode=0o600):
